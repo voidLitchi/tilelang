@@ -272,7 +272,7 @@ def build_lightning_indexer_sparse_bwd_kernel(
             T.dual_copy(A_l0c, A_ub, unit_flag_ctrl=3)
 
     @T.macro
-    def analyze_idx_contiguity(idx_ub, dI_ub, meta_ub, sid, S_k_val):
+    def analyze_idx_contiguity(idx_ub, dI_ub, meta_ub, pair_ub, sid, S_k_val, k_base):
         """256B SIMD pair-sorter + contiguity/validity analyzer (zero PIPE_S scan).
 
         When ``pair_strided_dma=True``, first pair-sorts adjacent valid pairs
@@ -393,6 +393,12 @@ def build_lightning_indexer_sparse_bwd_kernel(
                 dup_pair = S.vcmp(lo_self, hi_self, pair_m, op="eq")
                 bad_dup = S.vcadd(S.vsel(one_f, zero_f, dup_pair), pair_m)
                 S.vsts(meta_ub[8], S.vadd(bad_valid, bad_dup, one32), one32, "ONEPT_B32")
+
+                # Precompute packed (k_base + lo, hi - lo) in PIPE_V for 1-load uint64 unpack in Stage 1 & 4
+                lo_abs = S.vadds(lo_self, k_base, full32)
+                delta_self = S.vsub(hi_self, lo_self, full32)
+                packed_pair, _ = S.vintlv(lo_abs, delta_self)
+                S.vsts(pair_ub[0], packed_pair, full32, "NORM_B32")
         else:
             if pair_strided_dma:
                 with T.SimdVF():
@@ -489,11 +495,15 @@ def build_lightning_indexer_sparse_bwd_kernel(
                     dup_pair = S.vcmp(e_x2, o_x2, pair_m, op="eq")
                     bad_dup = S.vcadd(S.vsel(one_f, zero_f, dup_pair), pair_m)
                     S.vsts(meta_ub[8], S.vadd(bad_valid, bad_dup, one32), one32, "ONEPT_B32")
+                    lo_abs = S.vadds(e_x2, k_base, full32)
+                    delta_self = S.vsub(o_x2, e_x2, full32)
+                    packed_pair, _ = S.vintlv(lo_abs, delta_self)
+                    S.vsts(pair_ub[0], packed_pair, full32, "NORM_B32")
 
     @T.macro
-    def gather_tile_v3(K_gm, k_base, idx_ub, meta_ub, K_ub, sid, S_k_val):
+    def gather_tile_v3(K_gm, k_base, idx_ub, meta_ub, pair_u64, K_ub, sid, S_k_val):
         """SIMD-guided MTE2 gather: 64/32-row full burst, 4+(HALF_BK-4) sink+window 2-burst,
-        pair-sorted 2-row strided DMA (halving MTE2 commands), or 16/4/2-row coalesced."""
+        packed-uint64 8-pair strided DMA (1 UB load/pair, zero sub/k_base), or 16/2-row coalesced."""
         SLICE_STEP = HALF_BK // 4
         if meta_ub[0] == T.float32(0.0):
             i0 = idx_ub[sid * HALF_BK]
@@ -519,33 +529,58 @@ def build_lightning_indexer_sparse_bwd_kernel(
             else:
                 if meta_ub[5] < T.float32(4.0):
                     if pair_strided_dma and meta_ub[8] == T.float32(0.0):
-                        for r8 in T.serial(HALF_BK // 8):
-                            rb = r8 * 8
-                            ib = sid * HALF_BK + rb
-                            lo0 = idx_ub[ib + 0]
-                            hi0 = idx_ub[ib + 1]
-                            lo1 = idx_ub[ib + 2]
-                            hi1 = idx_ub[ib + 3]
-                            lo2 = idx_ub[ib + 4]
-                            hi2 = idx_ub[ib + 5]
-                            lo3 = idx_ub[ib + 6]
-                            hi3 = idx_ub[ib + 7]
-                            st0 = T.alloc_var("int64", init=T.Cast("int64", hi0 - lo0))
-                            st1 = T.alloc_var("int64", init=T.Cast("int64", hi1 - lo1))
-                            st2 = T.alloc_var("int64", init=T.Cast("int64", hi2 - lo2))
-                            st3 = T.alloc_var("int64", init=T.Cast("int64", hi3 - lo3))
+                        # 8 pairs (= 16 rows) per iter: 8x 64-bit UB loads unpack (k_base+lo, delta) directly!
+                        for r16 in T.serial(HALF_BK // 16):
+                            rb = r16 * 16
+                            pb = r16 * 8
+                            p0 = pair_u64[pb + 0]
+                            p1 = pair_u64[pb + 1]
+                            p2 = pair_u64[pb + 2]
+                            p3 = pair_u64[pb + 3]
+                            p4 = pair_u64[pb + 4]
+                            p5 = pair_u64[pb + 5]
+                            p6 = pair_u64[pb + 6]
+                            p7 = pair_u64[pb + 7]
+                            lo0 = T.alloc_var("int64", init=T.Cast("int64", p0 & T.uint64(0xFFFFFFFF)))
+                            st0 = T.alloc_var("int64", init=T.Cast("int64", p0 >> T.uint64(32)))
+                            lo1 = T.alloc_var("int64", init=T.Cast("int64", p1 & T.uint64(0xFFFFFFFF)))
+                            st1 = T.alloc_var("int64", init=T.Cast("int64", p1 >> T.uint64(32)))
+                            lo2 = T.alloc_var("int64", init=T.Cast("int64", p2 & T.uint64(0xFFFFFFFF)))
+                            st2 = T.alloc_var("int64", init=T.Cast("int64", p2 >> T.uint64(32)))
+                            lo3 = T.alloc_var("int64", init=T.Cast("int64", p3 & T.uint64(0xFFFFFFFF)))
+                            st3 = T.alloc_var("int64", init=T.Cast("int64", p3 >> T.uint64(32)))
+                            lo4 = T.alloc_var("int64", init=T.Cast("int64", p4 & T.uint64(0xFFFFFFFF)))
+                            st4 = T.alloc_var("int64", init=T.Cast("int64", p4 >> T.uint64(32)))
+                            lo5 = T.alloc_var("int64", init=T.Cast("int64", p5 & T.uint64(0xFFFFFFFF)))
+                            st5 = T.alloc_var("int64", init=T.Cast("int64", p5 >> T.uint64(32)))
+                            lo6 = T.alloc_var("int64", init=T.Cast("int64", p6 & T.uint64(0xFFFFFFFF)))
+                            st6 = T.alloc_var("int64", init=T.Cast("int64", p6 >> T.uint64(32)))
+                            lo7 = T.alloc_var("int64", init=T.Cast("int64", p7 & T.uint64(0xFFFFFFFF)))
+                            st7 = T.alloc_var("int64", init=T.Cast("int64", p7 >> T.uint64(32)))
                             kp0 = T.StridedTensor((N_k, 2, D), (D, st0 * D, 1), dtype, data=K_gm.data)
                             kp1 = T.StridedTensor((N_k, 2, D), (D, st1 * D, 1), dtype, data=K_gm.data)
                             kp2 = T.StridedTensor((N_k, 2, D), (D, st2 * D, 1), dtype, data=K_gm.data)
                             kp3 = T.StridedTensor((N_k, 2, D), (D, st3 * D, 1), dtype, data=K_gm.data)
-                            T.assume(k_base + lo0 < N_k)
-                            T.copy(kp0[k_base + lo0, 0:2, 0:D], K_ub[rb + 0 : rb + 2, 0:D], l2_cache_ctrl=k_l2_policy)
-                            T.assume(k_base + lo1 < N_k)
-                            T.copy(kp1[k_base + lo1, 0:2, 0:D], K_ub[rb + 2 : rb + 4, 0:D], l2_cache_ctrl=k_l2_policy)
-                            T.assume(k_base + lo2 < N_k)
-                            T.copy(kp2[k_base + lo2, 0:2, 0:D], K_ub[rb + 4 : rb + 6, 0:D], l2_cache_ctrl=k_l2_policy)
-                            T.assume(k_base + lo3 < N_k)
-                            T.copy(kp3[k_base + lo3, 0:2, 0:D], K_ub[rb + 6 : rb + 8, 0:D], l2_cache_ctrl=k_l2_policy)
+                            kp4 = T.StridedTensor((N_k, 2, D), (D, st4 * D, 1), dtype, data=K_gm.data)
+                            kp5 = T.StridedTensor((N_k, 2, D), (D, st5 * D, 1), dtype, data=K_gm.data)
+                            kp6 = T.StridedTensor((N_k, 2, D), (D, st6 * D, 1), dtype, data=K_gm.data)
+                            kp7 = T.StridedTensor((N_k, 2, D), (D, st7 * D, 1), dtype, data=K_gm.data)
+                            T.assume(lo0 < N_k)
+                            T.copy(kp0[lo0, 0:2, 0:D], K_ub[rb + 0 : rb + 2, 0:D], l2_cache_ctrl=k_l2_policy)
+                            T.assume(lo1 < N_k)
+                            T.copy(kp1[lo1, 0:2, 0:D], K_ub[rb + 2 : rb + 4, 0:D], l2_cache_ctrl=k_l2_policy)
+                            T.assume(lo2 < N_k)
+                            T.copy(kp2[lo2, 0:2, 0:D], K_ub[rb + 4 : rb + 6, 0:D], l2_cache_ctrl=k_l2_policy)
+                            T.assume(lo3 < N_k)
+                            T.copy(kp3[lo3, 0:2, 0:D], K_ub[rb + 6 : rb + 8, 0:D], l2_cache_ctrl=k_l2_policy)
+                            T.assume(lo4 < N_k)
+                            T.copy(kp4[lo4, 0:2, 0:D], K_ub[rb + 8 : rb + 10, 0:D], l2_cache_ctrl=k_l2_policy)
+                            T.assume(lo5 < N_k)
+                            T.copy(kp5[lo5, 0:2, 0:D], K_ub[rb + 10 : rb + 12, 0:D], l2_cache_ctrl=k_l2_policy)
+                            T.assume(lo6 < N_k)
+                            T.copy(kp6[lo6, 0:2, 0:D], K_ub[rb + 12 : rb + 14, 0:D], l2_cache_ctrl=k_l2_policy)
+                            T.assume(lo7 < N_k)
+                            T.copy(kp7[lo7, 0:2, 0:D], K_ub[rb + 14 : rb + 16, 0:D], l2_cache_ctrl=k_l2_policy)
                     elif (not pair_strided_dma) and meta_ub[6] == T.float32(0.0):
                         for r8 in T.serial(HALF_BK // 8):
                             rb = r8 * 8
@@ -584,34 +619,34 @@ def build_lightning_indexer_sparse_bwd_kernel(
                                 l2_cache_ctrl=k_l2_policy,
                             )
                         elif pair_strided_dma and meta_ub[8] == T.float32(0.0):
-                            # Branchless 2-row strided DMA across this non-contiguous slice (ZERO inner if!)
+                            # Branchless packed-uint64 2-row strided DMA across this non-contiguous slice
                             for sub8 in T.serial(SLICE_STEP // 8):
                                 rb = r_start + sub8 * 8
-                                ib = base_idx + sub8 * 8
-                                lo0 = idx_ub[ib + 0]
-                                hi0 = idx_ub[ib + 1]
-                                lo1 = idx_ub[ib + 2]
-                                hi1 = idx_ub[ib + 3]
-                                lo2 = idx_ub[ib + 4]
-                                hi2 = idx_ub[ib + 5]
-                                lo3 = idx_ub[ib + 6]
-                                hi3 = idx_ub[ib + 7]
-                                st0 = T.alloc_var("int64", init=T.Cast("int64", hi0 - lo0))
-                                st1 = T.alloc_var("int64", init=T.Cast("int64", hi1 - lo1))
-                                st2 = T.alloc_var("int64", init=T.Cast("int64", hi2 - lo2))
-                                st3 = T.alloc_var("int64", init=T.Cast("int64", hi3 - lo3))
+                                pb = (r_start // 2) + sub8 * 4
+                                p0 = pair_u64[pb + 0]
+                                p1 = pair_u64[pb + 1]
+                                p2 = pair_u64[pb + 2]
+                                p3 = pair_u64[pb + 3]
+                                lo0 = T.alloc_var("int64", init=T.Cast("int64", p0 & T.uint64(0xFFFFFFFF)))
+                                st0 = T.alloc_var("int64", init=T.Cast("int64", p0 >> T.uint64(32)))
+                                lo1 = T.alloc_var("int64", init=T.Cast("int64", p1 & T.uint64(0xFFFFFFFF)))
+                                st1 = T.alloc_var("int64", init=T.Cast("int64", p1 >> T.uint64(32)))
+                                lo2 = T.alloc_var("int64", init=T.Cast("int64", p2 & T.uint64(0xFFFFFFFF)))
+                                st2 = T.alloc_var("int64", init=T.Cast("int64", p2 >> T.uint64(32)))
+                                lo3 = T.alloc_var("int64", init=T.Cast("int64", p3 & T.uint64(0xFFFFFFFF)))
+                                st3 = T.alloc_var("int64", init=T.Cast("int64", p3 >> T.uint64(32)))
                                 kp_a = T.StridedTensor((N_k, 2, D), (D, st0 * D, 1), dtype, data=K_gm.data)
                                 kp_b = T.StridedTensor((N_k, 2, D), (D, st1 * D, 1), dtype, data=K_gm.data)
                                 kp_c = T.StridedTensor((N_k, 2, D), (D, st2 * D, 1), dtype, data=K_gm.data)
                                 kp_d = T.StridedTensor((N_k, 2, D), (D, st3 * D, 1), dtype, data=K_gm.data)
-                                T.assume(k_base + lo0 < N_k)
-                                T.copy(kp_a[k_base + lo0, 0:2, 0:D], K_ub[rb + 0 : rb + 2, 0:D], l2_cache_ctrl=k_l2_policy)
-                                T.assume(k_base + lo1 < N_k)
-                                T.copy(kp_b[k_base + lo1, 0:2, 0:D], K_ub[rb + 2 : rb + 4, 0:D], l2_cache_ctrl=k_l2_policy)
-                                T.assume(k_base + lo2 < N_k)
-                                T.copy(kp_c[k_base + lo2, 0:2, 0:D], K_ub[rb + 4 : rb + 6, 0:D], l2_cache_ctrl=k_l2_policy)
-                                T.assume(k_base + lo3 < N_k)
-                                T.copy(kp_d[k_base + lo3, 0:2, 0:D], K_ub[rb + 6 : rb + 8, 0:D], l2_cache_ctrl=k_l2_policy)
+                                T.assume(lo0 < N_k)
+                                T.copy(kp_a[lo0, 0:2, 0:D], K_ub[rb + 0 : rb + 2, 0:D], l2_cache_ctrl=k_l2_policy)
+                                T.assume(lo1 < N_k)
+                                T.copy(kp_b[lo1, 0:2, 0:D], K_ub[rb + 2 : rb + 4, 0:D], l2_cache_ctrl=k_l2_policy)
+                                T.assume(lo2 < N_k)
+                                T.copy(kp_c[lo2, 0:2, 0:D], K_ub[rb + 4 : rb + 6, 0:D], l2_cache_ctrl=k_l2_policy)
+                                T.assume(lo3 < N_k)
+                                T.copy(kp_d[lo3, 0:2, 0:D], K_ub[rb + 6 : rb + 8, 0:D], l2_cache_ctrl=k_l2_policy)
                         else:
                             for j in T.serial(SLICE_STEP):
                                 idx_j = idx_ub[base_idx + j]
@@ -623,9 +658,9 @@ def build_lightning_indexer_sparse_bwd_kernel(
                                     )
 
     @T.macro
-    def scatter_tile_v3(dK_ub, dK_fp32, k_base, idx_ub, meta_ub, sid, S_k_val):
+    def scatter_tile_v3(dK_ub, dK_fp32, k_base, idx_ub, meta_ub, pair_u64, sid, S_k_val):
         """SIMD-guided MTE3 FP32 atomic scatter: 64/32-row full burst, 4+(HALF_BK-4) sink+window 2-burst,
-        pair-sorted 2-row strided atomic DMA (halving MTE3 commands), or 16/4/2-row coalesced."""
+        packed-uint64 8-pair strided atomic DMA (1 UB load/pair, zero sub/k_base), or 16/2-row coalesced."""
         SLICE_STEP = HALF_BK // 4
         if meta_ub[0] == T.float32(0.0):
             j0 = idx_ub[sid * HALF_BK]
@@ -654,37 +689,66 @@ def build_lightning_indexer_sparse_bwd_kernel(
             else:
                 if meta_ub[5] < T.float32(4.0):
                     if pair_strided_dma and meta_ub[8] == T.float32(0.0):
-                        for r8 in T.serial(HALF_BK // 8):
-                            rb = r8 * 8
-                            ib = sid * HALF_BK + rb
-                            lo0 = idx_ub[ib + 0]
-                            hi0 = idx_ub[ib + 1]
-                            lo1 = idx_ub[ib + 2]
-                            hi1 = idx_ub[ib + 3]
-                            lo2 = idx_ub[ib + 4]
-                            hi2 = idx_ub[ib + 5]
-                            lo3 = idx_ub[ib + 6]
-                            hi3 = idx_ub[ib + 7]
-                            st0 = T.alloc_var("int64", init=T.Cast("int64", hi0 - lo0))
-                            st1 = T.alloc_var("int64", init=T.Cast("int64", hi1 - lo1))
-                            st2 = T.alloc_var("int64", init=T.Cast("int64", hi2 - lo2))
-                            st3 = T.alloc_var("int64", init=T.Cast("int64", hi3 - lo3))
+                        # 8 pairs (= 16 rows) per iter: 8x 64-bit UB loads unpack (k_base+lo, delta) directly!
+                        for r16 in T.serial(HALF_BK // 16):
+                            rb = r16 * 16
+                            pb = r16 * 8
+                            p0 = pair_u64[pb + 0]
+                            p1 = pair_u64[pb + 1]
+                            p2 = pair_u64[pb + 2]
+                            p3 = pair_u64[pb + 3]
+                            p4 = pair_u64[pb + 4]
+                            p5 = pair_u64[pb + 5]
+                            p6 = pair_u64[pb + 6]
+                            p7 = pair_u64[pb + 7]
+                            lo0 = T.alloc_var("int64", init=T.Cast("int64", p0 & T.uint64(0xFFFFFFFF)))
+                            st0 = T.alloc_var("int64", init=T.Cast("int64", p0 >> T.uint64(32)))
+                            lo1 = T.alloc_var("int64", init=T.Cast("int64", p1 & T.uint64(0xFFFFFFFF)))
+                            st1 = T.alloc_var("int64", init=T.Cast("int64", p1 >> T.uint64(32)))
+                            lo2 = T.alloc_var("int64", init=T.Cast("int64", p2 & T.uint64(0xFFFFFFFF)))
+                            st2 = T.alloc_var("int64", init=T.Cast("int64", p2 >> T.uint64(32)))
+                            lo3 = T.alloc_var("int64", init=T.Cast("int64", p3 & T.uint64(0xFFFFFFFF)))
+                            st3 = T.alloc_var("int64", init=T.Cast("int64", p3 >> T.uint64(32)))
+                            lo4 = T.alloc_var("int64", init=T.Cast("int64", p4 & T.uint64(0xFFFFFFFF)))
+                            st4 = T.alloc_var("int64", init=T.Cast("int64", p4 >> T.uint64(32)))
+                            lo5 = T.alloc_var("int64", init=T.Cast("int64", p5 & T.uint64(0xFFFFFFFF)))
+                            st5 = T.alloc_var("int64", init=T.Cast("int64", p5 >> T.uint64(32)))
+                            lo6 = T.alloc_var("int64", init=T.Cast("int64", p6 & T.uint64(0xFFFFFFFF)))
+                            st6 = T.alloc_var("int64", init=T.Cast("int64", p6 >> T.uint64(32)))
+                            lo7 = T.alloc_var("int64", init=T.Cast("int64", p7 & T.uint64(0xFFFFFFFF)))
+                            st7 = T.alloc_var("int64", init=T.Cast("int64", p7 >> T.uint64(32)))
                             dkp0 = T.StridedTensor((N_k, 2, D), (D, st0 * D, 1), accum_dtype, data=dK_fp32.data)
                             dkp1 = T.StridedTensor((N_k, 2, D), (D, st1 * D, 1), accum_dtype, data=dK_fp32.data)
                             dkp2 = T.StridedTensor((N_k, 2, D), (D, st2 * D, 1), accum_dtype, data=dK_fp32.data)
                             dkp3 = T.StridedTensor((N_k, 2, D), (D, st3 * D, 1), accum_dtype, data=dK_fp32.data)
-                            T.assume(k_base + lo0 < N_k)
+                            dkp4 = T.StridedTensor((N_k, 2, D), (D, st4 * D, 1), accum_dtype, data=dK_fp32.data)
+                            dkp5 = T.StridedTensor((N_k, 2, D), (D, st5 * D, 1), accum_dtype, data=dK_fp32.data)
+                            dkp6 = T.StridedTensor((N_k, 2, D), (D, st6 * D, 1), accum_dtype, data=dK_fp32.data)
+                            dkp7 = T.StridedTensor((N_k, 2, D), (D, st7 * D, 1), accum_dtype, data=dK_fp32.data)
+                            T.assume(lo0 < N_k)
                             T.assume_no_conflict(dkp0)
-                            T.copy(dK_ub[rb + 0 : rb + 2, 0:D], dkp0[k_base + lo0, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
-                            T.assume(k_base + lo1 < N_k)
+                            T.copy(dK_ub[rb + 0 : rb + 2, 0:D], dkp0[lo0, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                            T.assume(lo1 < N_k)
                             T.assume_no_conflict(dkp1)
-                            T.copy(dK_ub[rb + 2 : rb + 4, 0:D], dkp1[k_base + lo1, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
-                            T.assume(k_base + lo2 < N_k)
+                            T.copy(dK_ub[rb + 2 : rb + 4, 0:D], dkp1[lo1, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                            T.assume(lo2 < N_k)
                             T.assume_no_conflict(dkp2)
-                            T.copy(dK_ub[rb + 4 : rb + 6, 0:D], dkp2[k_base + lo2, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
-                            T.assume(k_base + lo3 < N_k)
+                            T.copy(dK_ub[rb + 4 : rb + 6, 0:D], dkp2[lo2, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                            T.assume(lo3 < N_k)
                             T.assume_no_conflict(dkp3)
-                            T.copy(dK_ub[rb + 6 : rb + 8, 0:D], dkp3[k_base + lo3, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                            T.copy(dK_ub[rb + 6 : rb + 8, 0:D], dkp3[lo3, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                            T.assume(lo4 < N_k)
+                            T.assume_no_conflict(dkp4)
+                            T.copy(dK_ub[rb + 8 : rb + 10, 0:D], dkp4[lo4, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                            T.assume(lo5 < N_k)
+                            T.assume_no_conflict(dkp5)
+                            T.copy(dK_ub[rb + 10 : rb + 12, 0:D], dkp5[lo5, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                            T.assume(lo6 < N_k)
+                            T.assume_no_conflict(dkp6)
+                            T.copy(dK_ub[rb + 12 : rb + 14, 0:D], dkp6[lo6, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                            T.assume(lo7 < N_k)
+                            T.assume_no_conflict(dkp7)
+                            T.copy(dK_ub[rb + 14 : rb + 16, 0:D], dkp7[lo7, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
                     elif (not pair_strided_dma) and meta_ub[6] == T.float32(0.0):
                         for r8 in T.serial(HALF_BK // 8):
                             rb = r8 * 8
@@ -733,38 +797,38 @@ def build_lightning_indexer_sparse_bwd_kernel(
                                 l2_cache_ctrl=dk_l2_policy,
                             )
                         elif pair_strided_dma and meta_ub[8] == T.float32(0.0):
-                            # Branchless 2-row strided atomic DMA across this non-contiguous slice (ZERO inner if!)
+                            # Branchless packed-uint64 2-row strided atomic DMA across this non-contiguous slice
                             for sub8 in T.serial(SLICE_STEP // 8):
                                 rb = r_start + sub8 * 8
-                                ib = base_idx + sub8 * 8
-                                lo0 = idx_ub[ib + 0]
-                                hi0 = idx_ub[ib + 1]
-                                lo1 = idx_ub[ib + 2]
-                                hi1 = idx_ub[ib + 3]
-                                lo2 = idx_ub[ib + 4]
-                                hi2 = idx_ub[ib + 5]
-                                lo3 = idx_ub[ib + 6]
-                                hi3 = idx_ub[ib + 7]
-                                st0 = T.alloc_var("int64", init=T.Cast("int64", hi0 - lo0))
-                                st1 = T.alloc_var("int64", init=T.Cast("int64", hi1 - lo1))
-                                st2 = T.alloc_var("int64", init=T.Cast("int64", hi2 - lo2))
-                                st3 = T.alloc_var("int64", init=T.Cast("int64", hi3 - lo3))
+                                pb = (r_start // 2) + sub8 * 4
+                                p0 = pair_u64[pb + 0]
+                                p1 = pair_u64[pb + 1]
+                                p2 = pair_u64[pb + 2]
+                                p3 = pair_u64[pb + 3]
+                                lo0 = T.alloc_var("int64", init=T.Cast("int64", p0 & T.uint64(0xFFFFFFFF)))
+                                st0 = T.alloc_var("int64", init=T.Cast("int64", p0 >> T.uint64(32)))
+                                lo1 = T.alloc_var("int64", init=T.Cast("int64", p1 & T.uint64(0xFFFFFFFF)))
+                                st1 = T.alloc_var("int64", init=T.Cast("int64", p1 >> T.uint64(32)))
+                                lo2 = T.alloc_var("int64", init=T.Cast("int64", p2 & T.uint64(0xFFFFFFFF)))
+                                st2 = T.alloc_var("int64", init=T.Cast("int64", p2 >> T.uint64(32)))
+                                lo3 = T.alloc_var("int64", init=T.Cast("int64", p3 & T.uint64(0xFFFFFFFF)))
+                                st3 = T.alloc_var("int64", init=T.Cast("int64", p3 >> T.uint64(32)))
                                 dkp_a = T.StridedTensor((N_k, 2, D), (D, st0 * D, 1), accum_dtype, data=dK_fp32.data)
                                 dkp_b = T.StridedTensor((N_k, 2, D), (D, st1 * D, 1), accum_dtype, data=dK_fp32.data)
                                 dkp_c = T.StridedTensor((N_k, 2, D), (D, st2 * D, 1), accum_dtype, data=dK_fp32.data)
                                 dkp_d = T.StridedTensor((N_k, 2, D), (D, st3 * D, 1), accum_dtype, data=dK_fp32.data)
-                                T.assume(k_base + lo0 < N_k)
+                                T.assume(lo0 < N_k)
                                 T.assume_no_conflict(dkp_a)
-                                T.copy(dK_ub[rb + 0 : rb + 2, 0:D], dkp_a[k_base + lo0, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
-                                T.assume(k_base + lo1 < N_k)
+                                T.copy(dK_ub[rb + 0 : rb + 2, 0:D], dkp_a[lo0, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                                T.assume(lo1 < N_k)
                                 T.assume_no_conflict(dkp_b)
-                                T.copy(dK_ub[rb + 2 : rb + 4, 0:D], dkp_b[k_base + lo1, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
-                                T.assume(k_base + lo2 < N_k)
+                                T.copy(dK_ub[rb + 2 : rb + 4, 0:D], dkp_b[lo1, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                                T.assume(lo2 < N_k)
                                 T.assume_no_conflict(dkp_c)
-                                T.copy(dK_ub[rb + 4 : rb + 6, 0:D], dkp_c[k_base + lo2, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
-                                T.assume(k_base + lo3 < N_k)
+                                T.copy(dK_ub[rb + 4 : rb + 6, 0:D], dkp_c[lo2, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                                T.assume(lo3 < N_k)
                                 T.assume_no_conflict(dkp_d)
-                                T.copy(dK_ub[rb + 6 : rb + 8, 0:D], dkp_d[k_base + lo3, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
+                                T.copy(dK_ub[rb + 6 : rb + 8, 0:D], dkp_d[lo3, 0:2, 0:D], l2_cache_ctrl=dk_l2_policy)
                         else:
                             for j in T.serial(SLICE_STEP):
                                 idx_j = idx_ub[base_idx + j]
@@ -904,6 +968,8 @@ def build_lightning_indexer_sparse_bwd_kernel(
                 dK_ub = T.alloc_shared((HALF_BK, D), accum_dtype)
                 idx_ub = T.alloc_shared((128,), "int32")  # padded to 128 so sid*32+64 stays in-bounds for BK=64
                 meta_ub = T.alloc_shared((64,), accum_dtype)
+                pair_ub = T.alloc_shared((64,), "int32")  # 32 packed (k_base+lo, delta) pairs/AIV
+                pair_u64 = T.view(pair_ub, shape=(32,), dtype="uint64")
                 dI_ub = T.alloc_shared((BK,), accum_dtype)
                 w_ub = T.alloc_shared((64,), accum_dtype)
                 w_scaled_ub = T.alloc_shared((64,), accum_dtype)
@@ -938,6 +1004,7 @@ def build_lightning_indexer_sparse_bwd_kernel(
                         dK_ub: 2,
                         idx_ub: 8,    # power-of-2 (& 7), covers Stage 0 -> Stage 4 (4 KiB UB)
                         meta_ub: 8,   # power-of-2 (& 7), covers Stage 0 -> Stage 4 (2 KiB UB)
+                        pair_ub: 8,   # power-of-2 (& 7), covers Stage 0 -> Stage 4 (2 KiB UB, shares meta_ub sync)
                         dI_ub: 8 if pair_strided_dma else 4,  # 8 slots (4 KiB UB) removes Stage 3->Stage 0 V_MTE2 stall
                         dA_store_ub: 2,
                     }
@@ -966,17 +1033,17 @@ def build_lightning_indexer_sparse_bwd_kernel(
                         T.copy(Indices[q_idx, k_off : k_off + BK], idx_ub[0:BK], l2_cache_ctrl="NOTALLOC_DROP")
                         if pair_strided_dma:
                             T.copy(dI[q_idx, k_off : k_off + BK], dI_ub[0:BK], l2_cache_ctrl="NOTALLOC_DROP")
-                            analyze_idx_contiguity(idx_ub, dI_ub, meta_ub, sid, S_k_val)
+                            analyze_idx_contiguity(idx_ub, dI_ub, meta_ub, pair_ub, sid, S_k_val, k_base)
                         else:
-                            analyze_idx_contiguity(idx_ub, dI_ub, meta_ub, sid, S_k_val)
+                            analyze_idx_contiguity(idx_ub, dI_ub, meta_ub, pair_ub, sid, S_k_val, k_base)
                             T.copy(dI[q_idx, k_off : k_off + BK], dI_ub[0:BK], l2_cache_ctrl="NOTALLOC_DROP")
 
-                    # Stage 1: Pure AIV MTE2 K gather using meta_ub already ready from Stage 0 (zero MTE3!).
+                    # Stage 1: Pure AIV MTE2 K gather using meta_ub/pair_u64 already ready from Stage 0 (zero MTE3!).
                     with T.Stage(1):
                         if step < 2:
                             zero_k_ub(K_ub)
                         for _once in T.serial(T.min(1, S_k_val)):
-                            gather_tile_v3(K_gm, k_base, idx_ub, meta_ub, K_ub, sid, S_k_val)
+                            gather_tile_v3(K_gm, k_base, idx_ub, meta_ub, pair_u64, K_ub, sid, S_k_val)
 
                     # Stage 2: Load Q_l1 -> a1_l0 (already prefetched 2 stages ago!), prefetch W -> w_ub (1 stage ahead),
                     # ship K_ub -> K_l1 (already in UB!), and run GEMM1.
@@ -1011,7 +1078,7 @@ def build_lightning_indexer_sparse_bwd_kernel(
                     with T.Stage(4):
                         T.set_atomic("add", accum_dtype)
                         for _once in T.serial(T.min(1, S_k_val)):
-                            scatter_tile_v3(dK_ub, dK_fp32, k_base, idx_ub, meta_ub, sid, S_k_val)
+                            scatter_tile_v3(dK_ub, dK_fp32, k_base, idx_ub, meta_ub, pair_u64, sid, S_k_val)
                         T.set_atomic_none()
                         if tk == NUM_K_TILES - 1:
                             T.copy(dw_out_ub[0:ROWS], dW[q_idx, sid * ROWS : (sid + 1) * ROWS], l2_cache_ctrl="NOTALLOC_CI")
