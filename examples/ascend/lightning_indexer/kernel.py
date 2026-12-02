@@ -53,6 +53,8 @@ def build_lightning_indexer_sparse_bwd_kernel(
     dk_l2_policy: str = "NORMAL_FV",
     k_l2_policy: str = "NORMAL_FV",
     pair_strided_dma: bool = True,
+    aic_gather: bool = False,
+    coop_aic_rows: int = 32,
 ):
     """Build the TileLang Ascend PrimFunc for ``lightning_indexer_sparse_bwd``.
 
@@ -100,6 +102,8 @@ def build_lightning_indexer_sparse_bwd_kernel(
         raise ValueError(f"K ({K}) must be a positive multiple of BK ({BK})")
     if num_cores <= 0:
         raise ValueError(f"num_cores must be positive, got {num_cores}")
+    if aic_gather:
+        pair_strided_dma = True
 
     NUM_K_TILES = K // BK
     ROWS = H // 2  # 16 rows per AIV (2 AIVs per AIC)
@@ -658,7 +662,7 @@ def build_lightning_indexer_sparse_bwd_kernel(
                                     )
 
     @T.macro
-    def scatter_tile_v3(dK_ub, dK_fp32, k_base, idx_ub, meta_ub, pair_u64, sid, S_k_val):
+    def scatter_tile_v3(dK_ub, dK_fp32, k_base, idx_ub, meta_ub, pair_u64, sid, S_k_val, pair_u64_offset=0):
         """SIMD-guided MTE3 FP32 atomic scatter: 64/32-row full burst, 4+(HALF_BK-4) sink+window 2-burst,
         packed-uint64 8-pair strided atomic DMA (1 UB load/pair, zero sub/k_base), or 16/2-row coalesced."""
         SLICE_STEP = HALF_BK // 4
@@ -692,7 +696,7 @@ def build_lightning_indexer_sparse_bwd_kernel(
                         # 8 pairs (= 16 rows) per iter: 8x 64-bit UB loads unpack (k_base+lo, delta) directly!
                         for r16 in T.serial(HALF_BK // 16):
                             rb = r16 * 16
-                            pb = r16 * 8
+                            pb = pair_u64_offset + r16 * 8
                             p0 = pair_u64[pb + 0]
                             p1 = pair_u64[pb + 1]
                             p2 = pair_u64[pb + 2]
@@ -800,7 +804,7 @@ def build_lightning_indexer_sparse_bwd_kernel(
                             # Branchless packed-uint64 2-row strided atomic DMA across this non-contiguous slice
                             for sub8 in T.serial(SLICE_STEP // 8):
                                 rb = r_start + sub8 * 8
-                                pb = (r_start // 2) + sub8 * 4
+                                pb = pair_u64_offset + (r_start // 2) + sub8 * 4
                                 p0 = pair_u64[pb + 0]
                                 p1 = pair_u64[pb + 1]
                                 p2 = pair_u64[pb + 2]
@@ -915,6 +919,535 @@ def build_lightning_indexer_sparse_bwd_kernel(
             if idx_r >= 0 and idx_r < S_k_val:
                 T.assume_no_conflict(dK_fp32)
                 T.copy(dK_ub[r, 0:D], dK_fp32[k_base + idx_r, 0:D], l2_cache_ctrl=dk_l2_policy)
+
+    if staged_pipeline and interleaved_pipeline and aic_gather:
+        # V9 5-Stage 3-Way Cooperative Gather (AIC + AIV0 + AIV1) with AIC DCache Preload
+        # (keeps V7 main_v2 intact alongside; supports coop_aic_rows in {32, 64, 128} for BK=128):
+        #  - Stage 0: AIC (Q prefetch + asc_datacache_preload on Indices_u64) ||
+        #             AIV (W + Indices [NORMAL_FV] + dI + fused SIMD pair-sort & meta/pair pack)
+        #  - Stage 1: AIC (direct GM->L1 ND2NZ gather of K_l1[0:R_aic] from preloaded DCache) ||
+        #             AIV (packed-uint64 8-pair strided / single-burst gather of K_ub[0:R_aiv])
+        #  - Stage 2: AIV (dual_copy K_ub -> K_l1[R_aic:BK]) + AIC (Q_l1->a1_l0 + GEMM1 -> A_ub)
+        #  - Stage 3: AIV (SIMD ReLU/dW/dA + dA->dA_l1) + AIC (GEMM3->dK_ub + GEMM2 + direct dQ->GM)
+        #  - Stage 4: AIV (packed-uint64 8-pair strided atomic dK scatter + dW store)
+        TK_SHIFT = 2 if BK == 128 else 3
+        TK_MASK = NUM_K_TILES - 1
+        R_AIC = BK if BK == 64 else coop_aic_rows
+        if R_AIC not in (32, 64, 128) or R_AIC > BK:
+            raise ValueError(f"coop_aic_rows must be in (32, 64, 128) and <= BK ({BK}), got {coop_aic_rows}")
+        R_AIV = (BK - R_AIC) // 2  # 48 for R_AIC=32, 32 for R_AIC=64, 0 for R_AIC=128
+
+        @T.macro
+        def zero_k_ub_coop(K_ub):
+            with T.SimdVF():
+                full16 = S.pset(16, "PAT_ALL")
+                zero_bf16 = T.reinterpret(S.vdup(T.uint16(0), "uint16", full16), "bfloat16x128")
+                for r in T.unroll(R_AIV):
+                    S.vsts(K_ub[r, 0], zero_bf16, full16, "NORM_B16")
+
+        @T.macro
+        def analyze_idx_contiguity_coop(idx_ub, dI_ub, meta_ub, pair_ub, sid, S_k_val, k_base):
+            """Single fused 256B SimdVF for V9 3-way coop (BK=128):
+            - Pair-sorts ALL 128 slots of (idx_ub, dI_ub) identically on both AIVs.
+            - Writes meta_ub[0..8] for scatter (rows [sid*64 : sid*64+64]).
+            - Writes ALL 64 packed uint64 pairs into pair_ub[0:128] (rows 0..63 & 64..127).
+            - Writes meta_ub[9..11] for THIS AIV's cooperative gather slice [R_AIC+sid*R_AIV : +R_AIV]
+              purely from registers (ZERO UB reload, ZERO RAW hazard!).
+            """
+            with T.SimdVF():
+                full32 = S.pset(32, "PAT_ALL")
+                one32 = S.pset(32, "PAT_VL1")
+                pair_m = S.pset(32, "PAT_VL32")
+                zero_f = S.vdup(T.float32(0.0), "float32", full32)
+                one_f = S.vdup(T.float32(1.0), "float32", full32)
+
+                # Load all BRC_B32 slice base broadcasts BEFORE in-place vsts (zero UB RAW hazard)
+                v_b4 = S.vadds(S.vld(idx_ub[sid * HALF_BK + 4], "BRC_B32"), T.int32(-4), full32)
+                v_b1 = S.vadds(S.vld(idx_ub[sid * HALF_BK + 16], "BRC_B32"), T.int32(-16), full32)
+                v_b2 = S.vadds(S.vld(idx_ub[sid * HALF_BK + 32], "BRC_B32"), T.int32(-32), full32)
+                v_b3 = S.vadds(S.vld(idx_ub[sid * HALF_BK + 48], "BRC_B32"), T.int32(-48), full32)
+                if R_AIC == 32:
+                    v_g0_base = S.vadds(S.vld(idx_ub[32], "BRC_B32"), T.int32(-32), full32)
+                    v_g1_base = S.vadds(S.vld(idx_ub[80], "BRC_B32"), T.int32(-16), full32)
+                elif R_AIC == 64:
+                    v_g0_base = S.vld(idx_ub[64], "BRC_B32")
+                    v_g1_base = S.vadds(S.vld(idx_ub[96], "BRC_B32"), T.int32(-32), full32)
+
+                # Chunk 0: slots [0..63]
+                v_x0 = S.vld(idx_ub[0], "NORM")
+                v_d0 = S.vld(dI_ub[0], "NORM")
+                e_x0, o_x0 = S.vdintlv(v_x0, v_x0)
+                e_d0, o_d0 = S.vdintlv(v_d0, v_d0)
+                ve0 = S.pand(S.vcmps(e_x0, T.int32(0), full32, op="ge"), S.vcmps(e_x0, S_k_val, full32, op="lt"), full32)
+                vo0 = S.pand(S.vcmps(o_x0, T.int32(0), full32, op="ge"), S.vcmps(o_x0, S_k_val, full32, op="lt"), full32)
+                sw0 = S.pand(S.pand(ve0, vo0, full32), S.vcmp(e_x0, o_x0, full32, op="gt"), full32)
+                lo_x0 = S.vsel(o_x0, e_x0, sw0)
+                hi_x0 = S.vsel(e_x0, o_x0, sw0)
+                sx0, _ = S.vintlv(lo_x0, hi_x0)
+                sd0, _ = S.vintlv(S.vsel(o_d0, e_d0, sw0), S.vsel(e_d0, o_d0, sw0))
+                S.vsts(idx_ub[0], sx0, full32, "NORM_B32")
+                S.vsts(dI_ub[0], sd0, full32, "NORM_B32")
+
+                # Chunk 1: slots [64..127]
+                v_x1 = S.vld(idx_ub[64], "NORM")
+                v_d1 = S.vld(dI_ub[64], "NORM")
+                e_x1, o_x1 = S.vdintlv(v_x1, v_x1)
+                e_d1, o_d1 = S.vdintlv(v_d1, v_d1)
+                ve1 = S.pand(S.vcmps(e_x1, T.int32(0), full32, op="ge"), S.vcmps(e_x1, S_k_val, full32, op="lt"), full32)
+                vo1 = S.pand(S.vcmps(o_x1, T.int32(0), full32, op="ge"), S.vcmps(o_x1, S_k_val, full32, op="lt"), full32)
+                sw1 = S.pand(S.pand(ve1, vo1, full32), S.vcmp(e_x1, o_x1, full32, op="gt"), full32)
+                lo_x1 = S.vsel(o_x1, e_x1, sw1)
+                hi_x1 = S.vsel(e_x1, o_x1, sw1)
+                sx1, _ = S.vintlv(lo_x1, hi_x1)
+                sd1, _ = S.vintlv(S.vsel(o_d1, e_d1, sw1), S.vsel(e_d1, o_d1, sw1))
+                S.vsts(idx_ub[64], sx1, full32, "NORM_B32")
+                S.vsts(dI_ub[64], sd1, full32, "NORM_B32")
+
+                # Store ALL 64 packed (k_base + lo, hi - lo) pairs into pair_ub[0:128]
+                pk0, _ = S.vintlv(S.vadds(lo_x0, k_base, full32), S.vsub(hi_x0, lo_x0, full32))
+                pk1, _ = S.vintlv(S.vadds(lo_x1, k_base, full32), S.vsub(hi_x1, lo_x1, full32))
+                S.vsts(pair_ub[0], pk0, full32, "NORM_B32")
+                S.vsts(pair_ub[64], pk1, full32, "NORM_B32")
+
+                # Scatter metadata meta_ub[0..8] for [sid*64 : sid*64+64] (exact same as V7)
+                is_sid0 = S.vcmps(S.vdup(sid, "int32", full32), T.int32(0), full32, op="eq")
+                v_idx = S.vsel(sx0, sx1, is_sid0)
+                lo_self = S.vsel(lo_x0, lo_x1, is_sid0)
+                hi_self = S.vsel(hi_x0, hi_x1, is_sid0)
+
+                v_iota = S.vci(T.int32(0), "int32", "INC_ORDER")
+                v_diff = S.vsub(v_idx, v_iota, full32)
+                m0 = S.vcmps(v_iota, T.int32(16), full32, op="lt")
+                m_lt32 = S.vcmps(v_iota, T.int32(32), full32, op="lt")
+                m1 = S.pxor(m_lt32, m0, full32)
+                m_lt48 = S.vcmps(v_iota, T.int32(48), full32, op="lt")
+                m2 = S.pxor(m_lt48, m_lt32, full32)
+                m3 = S.pnot(m_lt48, full32)
+
+                valid_m = S.pand(S.vcmps(v_idx, T.int32(0), full32, op="ge"), S.vcmps(v_idx, S_k_val, full32, op="lt"), full32)
+                bad_valid = S.vcadd(S.vsel(zero_f, one_f, valid_m), full32)
+                S.vsts(meta_ub[6], bad_valid, one32, "ONEPT_B32")
+
+                v_b0 = S.vdupv(v_diff, full32, "POS_LOWEST")
+                eq_all = S.vcmp(v_diff, v_b0, full32, op="eq")
+                bad_all = S.vcadd(S.vsel(zero_f, one_f, eq_all), full32)
+                S.vsts(meta_ub[0], S.vadd(bad_all, bad_valid, one32), one32, "ONEPT_B32")
+
+                m_head4 = S.vcmps(v_iota, T.int32(4), full32, op="lt")
+                m_tail4 = S.pxor(full32, m_head4, full32)
+                bad_h4 = S.vcadd(S.vsel(zero_f, one_f, S.pand(eq_all, valid_m, m_head4)), m_head4)
+                ok_t4 = S.pand(S.vcmp(v_diff, v_b4, m_tail4, op="eq"), valid_m, m_tail4)
+                bad_t4 = S.vcadd(S.vsel(zero_f, one_f, ok_t4), m_tail4)
+                S.vsts(meta_ub[7], S.vadd(bad_h4, bad_t4, one32), one32, "ONEPT_B32")
+
+                S.vsts(meta_ub[1], S.vcadd(S.vsel(zero_f, one_f, S.pand(eq_all, valid_m, m0)), m0), one32, "ONEPT_B32")
+                S.vsts(meta_ub[2], S.vcadd(S.vsel(zero_f, one_f, S.pand(S.vcmp(v_diff, v_b1, m1, op="eq"), valid_m, m1)), m1), one32, "ONEPT_B32")
+                S.vsts(meta_ub[3], S.vcadd(S.vsel(zero_f, one_f, S.pand(S.vcmp(v_diff, v_b2, m2, op="eq"), valid_m, m2)), m2), one32, "ONEPT_B32")
+                S.vsts(meta_ub[4], S.vcadd(S.vsel(zero_f, one_f, S.pand(S.vcmp(v_diff, v_b3, m3, op="eq"), valid_m, m3)), m3), one32, "ONEPT_B32")
+
+                e_diff, o_diff = S.vdintlv(v_diff, v_diff)
+                S.vsts(meta_ub[5], S.vcadd(S.vsel(one_f, zero_f, S.vcmp(e_diff, o_diff, pair_m, op="eq")), pair_m), one32, "ONEPT_B32")
+
+                bad_dup = S.vcadd(S.vsel(one_f, zero_f, S.vcmp(lo_self, hi_self, pair_m, op="eq")), pair_m)
+                S.vsts(meta_ub[8], S.vadd(bad_valid, bad_dup, one32), one32, "ONEPT_B32")
+
+                # Cooperative AIV gather metadata meta_ub[9..11] for [R_AIC + sid*R_AIV : +R_AIV]
+                if R_AIC == 32:
+                    # sid=0: sx0[32..63] + sx1[0..15] (48 rows); sid=1: sx1[16..63] (48 rows)
+                    val_s0 = S.pand(S.vcmps(sx0, T.int32(0), full32, op="ge"), S.vcmps(sx0, S_k_val, full32, op="lt"), full32)
+                    val_s1 = S.pand(S.vcmps(sx1, T.int32(0), full32, op="ge"), S.vcmps(sx1, S_k_val, full32, op="lt"), full32)
+                    diff0 = S.vsub(sx0, v_iota, full32)
+                    diff1 = S.vsub(sx1, v_iota, full32)
+                    m_ge32 = S.pnot(m_lt32, full32)
+                    m_ge16 = S.pnot(m0, full32)
+                    m_lt8 = S.vcmps(v_iota, T.int32(8), full32, op="lt")
+                    m_p8_31 = S.pxor(pair_m, m_lt8, full32)
+
+                    bval_g0 = S.vadd(
+                        S.vcadd(S.vsel(zero_f, one_f, val_s0), m_ge32),
+                        S.vcadd(S.vsel(zero_f, one_f, val_s1), m0),
+                        one32,
+                    )
+                    bctg_g0 = S.vadd(
+                        S.vcadd(S.vsel(zero_f, one_f, S.pand(S.vcmp(diff0, v_g0_base, m_ge32, op="eq"), val_s0, m_ge32)), m_ge32),
+                        S.vcadd(S.vsel(zero_f, one_f, S.pand(S.vcmp(diff1, S.vadds(v_g0_base, T.int32(64), full32), m0, op="eq"), val_s1, m0)), m0),
+                        one32,
+                    )
+                    bdup_g0 = S.vadd(
+                        S.vcadd(S.vsel(one_f, zero_f, S.vcmp(lo_x0, hi_x0, m1, op="eq")), m1),
+                        S.vcadd(S.vsel(one_f, zero_f, S.vcmp(lo_x1, hi_x1, m_lt8, op="eq")), m_lt8),
+                        one32,
+                    )
+
+                    bval_g1 = S.vcadd(S.vsel(zero_f, one_f, val_s1), m_ge16)
+                    bctg_g1 = S.vcadd(S.vsel(zero_f, one_f, S.pand(S.vcmp(diff1, v_g1_base, m_ge16, op="eq"), val_s1, m_ge16)), m_ge16)
+                    bdup_g1 = S.vcadd(S.vsel(one_f, zero_f, S.vcmp(lo_x1, hi_x1, m_p8_31, op="eq")), m_p8_31)
+
+                    bctg_g = S.vsel(bctg_g0, bctg_g1, is_sid0)
+                    bval_g = S.vsel(bval_g0, bval_g1, is_sid0)
+                    bdup_g = S.vsel(bdup_g0, bdup_g1, is_sid0)
+                    S.vsts(meta_ub[9], bctg_g, one32, "ONEPT_B32")
+                    S.vsts(meta_ub[10], S.vadd(bval_g, bdup_g, one32), one32, "ONEPT_B32")
+                    S.vsts(meta_ub[11], bval_g, one32, "ONEPT_B32")
+                elif R_AIC == 64:
+                    # sid=0: sx1[0..31] (32 rows); sid=1: sx1[32..63] (32 rows)
+                    val_s1 = S.pand(S.vcmps(sx1, T.int32(0), full32, op="ge"), S.vcmps(sx1, S_k_val, full32, op="lt"), full32)
+                    diff1 = S.vsub(sx1, v_iota, full32)
+                    m_ge32 = S.pnot(m_lt32, full32)
+
+                    bval_g0 = S.vcadd(S.vsel(zero_f, one_f, val_s1), m_lt32)
+                    bctg_g0 = S.vcadd(S.vsel(zero_f, one_f, S.pand(S.vcmp(diff1, v_g0_base, m_lt32, op="eq"), val_s1, m_lt32)), m_lt32)
+                    bdup_g0 = S.vcadd(S.vsel(one_f, zero_f, S.vcmp(lo_x1, hi_x1, m0, op="eq")), m0)
+
+                    bval_g1 = S.vcadd(S.vsel(zero_f, one_f, val_s1), m_ge32)
+                    bctg_g1 = S.vcadd(S.vsel(zero_f, one_f, S.pand(S.vcmp(diff1, v_g1_base, m_ge32, op="eq"), val_s1, m_ge32)), m_ge32)
+                    bdup_g1 = S.vcadd(S.vsel(one_f, zero_f, S.vcmp(lo_x1, hi_x1, m1, op="eq")), m1)
+
+                    bctg_g = S.vsel(bctg_g0, bctg_g1, is_sid0)
+                    bval_g = S.vsel(bval_g0, bval_g1, is_sid0)
+                    bdup_g = S.vsel(bdup_g0, bdup_g1, is_sid0)
+                    S.vsts(meta_ub[9], bctg_g, one32, "ONEPT_B32")
+                    S.vsts(meta_ub[10], S.vadd(bval_g, bdup_g, one32), one32, "ONEPT_B32")
+                    S.vsts(meta_ub[11], bval_g, one32, "ONEPT_B32")
+
+        @T.macro
+        def gather_tile_coop(K_gm, k_base, idx_ub, meta_ub, pair_u64, K_ub, sid, S_k_val):
+            """Pure-MTE2 AIV cooperative gather of R_AIV rows [R_AIC + sid*R_AIV : +R_AIV] into K_ub[0:R_AIV].
+            Zero PIPE_V ops inside Stage 1 so InsertSync never emits a PIPE_V->PIPE_MTE2 stall barrier!
+            """
+            row_off = R_AIC + sid * R_AIV
+            pair_off = row_off >> 1
+            if meta_ub[9] == T.float32(0.0):
+                i0 = idx_ub[row_off]
+                T.copy(
+                    K_gm[k_base + i0 : k_base + i0 + R_AIV, 0:D],
+                    K_ub[0:R_AIV, 0:D],
+                    l2_cache_ctrl=k_l2_policy,
+                )
+            elif meta_ub[10] == T.float32(0.0):
+                # 8 pairs (= 16 rows) per iter: 3 iters for R_AIV=48, 2 iters for R_AIV=32
+                for r16 in T.serial(R_AIV // 16):
+                    rb = r16 * 16
+                    pb = pair_off + r16 * 8
+                    p0 = pair_u64[pb + 0]
+                    p1 = pair_u64[pb + 1]
+                    p2 = pair_u64[pb + 2]
+                    p3 = pair_u64[pb + 3]
+                    p4 = pair_u64[pb + 4]
+                    p5 = pair_u64[pb + 5]
+                    p6 = pair_u64[pb + 6]
+                    p7 = pair_u64[pb + 7]
+                    lo0 = T.alloc_var("int64", init=T.Cast("int64", p0 & T.uint64(0xFFFFFFFF)))
+                    st0 = T.alloc_var("int64", init=T.Cast("int64", p0 >> T.uint64(32)))
+                    lo1 = T.alloc_var("int64", init=T.Cast("int64", p1 & T.uint64(0xFFFFFFFF)))
+                    st1 = T.alloc_var("int64", init=T.Cast("int64", p1 >> T.uint64(32)))
+                    lo2 = T.alloc_var("int64", init=T.Cast("int64", p2 & T.uint64(0xFFFFFFFF)))
+                    st2 = T.alloc_var("int64", init=T.Cast("int64", p2 >> T.uint64(32)))
+                    lo3 = T.alloc_var("int64", init=T.Cast("int64", p3 & T.uint64(0xFFFFFFFF)))
+                    st3 = T.alloc_var("int64", init=T.Cast("int64", p3 >> T.uint64(32)))
+                    lo4 = T.alloc_var("int64", init=T.Cast("int64", p4 & T.uint64(0xFFFFFFFF)))
+                    st4 = T.alloc_var("int64", init=T.Cast("int64", p4 >> T.uint64(32)))
+                    lo5 = T.alloc_var("int64", init=T.Cast("int64", p5 & T.uint64(0xFFFFFFFF)))
+                    st5 = T.alloc_var("int64", init=T.Cast("int64", p5 >> T.uint64(32)))
+                    lo6 = T.alloc_var("int64", init=T.Cast("int64", p6 & T.uint64(0xFFFFFFFF)))
+                    st6 = T.alloc_var("int64", init=T.Cast("int64", p6 >> T.uint64(32)))
+                    lo7 = T.alloc_var("int64", init=T.Cast("int64", p7 & T.uint64(0xFFFFFFFF)))
+                    st7 = T.alloc_var("int64", init=T.Cast("int64", p7 >> T.uint64(32)))
+                    kp0 = T.StridedTensor((N_k, 2, D), (D, st0 * D, 1), dtype, data=K_gm.data)
+                    kp1 = T.StridedTensor((N_k, 2, D), (D, st1 * D, 1), dtype, data=K_gm.data)
+                    kp2 = T.StridedTensor((N_k, 2, D), (D, st2 * D, 1), dtype, data=K_gm.data)
+                    kp3 = T.StridedTensor((N_k, 2, D), (D, st3 * D, 1), dtype, data=K_gm.data)
+                    kp4 = T.StridedTensor((N_k, 2, D), (D, st4 * D, 1), dtype, data=K_gm.data)
+                    kp5 = T.StridedTensor((N_k, 2, D), (D, st5 * D, 1), dtype, data=K_gm.data)
+                    kp6 = T.StridedTensor((N_k, 2, D), (D, st6 * D, 1), dtype, data=K_gm.data)
+                    kp7 = T.StridedTensor((N_k, 2, D), (D, st7 * D, 1), dtype, data=K_gm.data)
+                    T.assume(lo0 < N_k)
+                    T.copy(kp0[lo0, 0:2, 0:D], K_ub[rb + 0 : rb + 2, 0:D], l2_cache_ctrl=k_l2_policy)
+                    T.assume(lo1 < N_k)
+                    T.copy(kp1[lo1, 0:2, 0:D], K_ub[rb + 2 : rb + 4, 0:D], l2_cache_ctrl=k_l2_policy)
+                    T.assume(lo2 < N_k)
+                    T.copy(kp2[lo2, 0:2, 0:D], K_ub[rb + 4 : rb + 6, 0:D], l2_cache_ctrl=k_l2_policy)
+                    T.assume(lo3 < N_k)
+                    T.copy(kp3[lo3, 0:2, 0:D], K_ub[rb + 6 : rb + 8, 0:D], l2_cache_ctrl=k_l2_policy)
+                    T.assume(lo4 < N_k)
+                    T.copy(kp4[lo4, 0:2, 0:D], K_ub[rb + 8 : rb + 10, 0:D], l2_cache_ctrl=k_l2_policy)
+                    T.assume(lo5 < N_k)
+                    T.copy(kp5[lo5, 0:2, 0:D], K_ub[rb + 10 : rb + 12, 0:D], l2_cache_ctrl=k_l2_policy)
+                    T.assume(lo6 < N_k)
+                    T.copy(kp6[lo6, 0:2, 0:D], K_ub[rb + 12 : rb + 14, 0:D], l2_cache_ctrl=k_l2_policy)
+                    T.assume(lo7 < N_k)
+                    T.copy(kp7[lo7, 0:2, 0:D], K_ub[rb + 14 : rb + 16, 0:D], l2_cache_ctrl=k_l2_policy)
+            elif meta_ub[11] >= T.float32(R_AIV) and S_k_val >= R_AIV:
+                # All-invalid slice: fill K_ub with finite K_gm[k_base : +R_AIV] in 1 burst (dA=0 masks it out)
+                T.assume(k_base + R_AIV <= N_k)
+                T.copy(K_gm[k_base : k_base + R_AIV, 0:D], K_ub[0:R_AIV, 0:D], l2_cache_ctrl=k_l2_policy)
+            else:
+                # Safe pure-MTE2 fallback: fill every row with finite K_gm[k_base + safe_idx] (zero PIPE_V!)
+                for r in T.serial(R_AIV):
+                    idx_r = idx_ub[row_off + r]
+                    s_r = T.if_then_else(idx_r >= 0 and idx_r < S_k_val, idx_r, 0)
+                    T.assume(k_base + s_r < N_k)
+                    T.copy(K_gm[k_base + s_r, 0:D], K_ub[r, 0:D], l2_cache_ctrl=k_l2_policy)
+
+        @T.macro
+        def aic_gather_k_to_l1(K_gm, Indices, Indices_u64, K_l1, q_idx, k_off, k_base, S_k_val):
+            """Direct AIC GM->L1 ND2NZ gather of rows [0:R_AIC] from preloaded DCache."""
+            T.assume(q_idx >= 0)
+            T.assume(q_idx < N_q)
+            pb0 = k_off >> 1
+            f0 = T.alloc_var("int32", init=Indices[q_idx, k_off + 0])
+            f4 = T.alloc_var("int32", init=Indices[q_idx, k_off + 4])
+            mode = T.alloc_var("int32", init=0)  # 0=strided, 1=full R_AIC burst, 2=4+(R_AIC-4) burst, 3=all_neg1
+            if (
+                f0 >= 0
+                and f0 + 4 <= S_k_val
+                and f4 >= 0
+                and f4 + (R_AIC - 4) <= S_k_val
+                and Indices[q_idx, k_off + 1] == f0 + 1
+                and Indices[q_idx, k_off + 2] == f0 + 2
+                and Indices[q_idx, k_off + 3] == f0 + 3
+            ):
+                mode = T.if_then_else(f4 == f0 + 4, 1, 2)
+                # Check 2 indices per uint64 load (halves scalar iterations & loads vs int32 loop!)
+                for c2 in T.serial((R_AIC - 4) // 2):
+                    ev = T.Cast("uint64", T.Cast("uint32", f4 + c2 * 2))
+                    od = T.Cast("uint64", T.Cast("uint32", f4 + c2 * 2 + 1))
+                    if Indices_u64[q_idx, pb0 + 2 + c2] != (ev | (od << T.uint64(32))):
+                        mode = 0
+            elif f0 < 0 and f4 < 0 and S_k_val >= R_AIC:
+                mode = 3
+                for c2 in T.serial(R_AIC // 2):
+                    if Indices_u64[q_idx, pb0 + c2] != T.uint64(0xFFFFFFFFFFFFFFFF):
+                        mode = 0
+
+            if mode == 1:
+                T.assume(k_base + f0 >= 0)
+                T.assume(k_base + f0 + R_AIC <= N_k)
+                T.copy(
+                    K_gm[k_base + f0 : k_base + f0 + R_AIC, 0:D],
+                    K_l1[0:R_AIC, 0:D],
+                    l2_cache_ctrl=k_l2_policy,
+                )
+            elif mode == 2:
+                T.assume(k_base + f0 >= 0)
+                T.assume(k_base + f0 + 4 <= N_k)
+                T.copy(
+                    K_gm[k_base + f0 : k_base + f0 + 4, 0:D],
+                    K_l1[0:4, 0:D],
+                    l2_cache_ctrl=k_l2_policy,
+                )
+                T.assume(k_base + f4 >= 0)
+                T.assume(k_base + f4 + (R_AIC - 4) <= N_k)
+                T.copy(
+                    K_gm[k_base + f4 : k_base + f4 + (R_AIC - 4), 0:D],
+                    K_l1[4:R_AIC, 0:D],
+                    l2_cache_ctrl=k_l2_policy,
+                )
+            elif mode == 3:
+                T.assume(k_base >= 0)
+                T.assume(k_base + R_AIC <= N_k)
+                T.copy(
+                    K_gm[k_base : k_base + R_AIC, 0:D],
+                    K_l1[0:R_AIC, 0:D],
+                    l2_cache_ctrl=k_l2_policy,
+                )
+            else:
+                for p in T.serial(R_AIC // 2):
+                    r = p * 2
+                    u64 = Indices_u64[q_idx, pb0 + p]
+                    a0 = T.Cast("int32", u64 & T.uint64(0xFFFFFFFF))
+                    a1 = T.Cast("int32", u64 >> T.uint64(32))
+                    lo = T.alloc_var("int32", init=T.min(a0, a1))
+                    hi = T.alloc_var("int32", init=T.max(a0, a1))
+                    if lo >= 0 and hi < S_k_val and hi > lo:
+                        st = T.alloc_var("int64", init=T.Cast("int64", hi - lo))
+                        kp = T.StridedTensor((N_k, 2, D), (D, st * D, 1), dtype, data=K_gm.data)
+                        T.assume(k_base + lo >= 0)
+                        T.assume(k_base + lo < N_k)
+                        T.copy(kp[k_base + lo, 0:2, 0:D], K_l1[r : r + 2, 0:D], l2_cache_ctrl=k_l2_policy)
+                    else:
+                        # Safe fallback for invalid/OOB/duplicate rows (guarantees finite K_l1, zero NaN).
+                        x0 = Indices[q_idx, k_off + r + 0]
+                        x1 = Indices[q_idx, k_off + r + 1]
+                        s0 = T.alloc_var("int32", init=T.if_then_else(x0 >= 0 and x0 < S_k_val, x0, 0))
+                        s1 = T.alloc_var("int32", init=T.if_then_else(x1 >= 0 and x1 < S_k_val, x1, 0))
+                        T.assume(k_base + s0 >= 0)
+                        T.assume(k_base + s0 < N_k)
+                        T.copy(K_gm[k_base + s0 : k_base + s0 + 1, 0:D], K_l1[r + 0 : r + 1, 0:D], l2_cache_ctrl=k_l2_policy)
+                        T.assume(k_base + s1 >= 0)
+                        T.assume(k_base + s1 < N_k)
+                        T.copy(K_gm[k_base + s1 : k_base + s1 + 1, 0:D], K_l1[r + 1 : r + 2, 0:D], l2_cache_ctrl=k_l2_policy)
+
+        @T.prim_func
+        def main_v3_aic_gather(
+            Q: T.Tensor((N_q, H, D), dtype),
+            K_gm: T.Tensor((N_k, D), dtype),
+            W: T.Tensor((N_q, H), accum_dtype),
+            Indices: T.Tensor((N_q, K), "int32"),
+            dI: T.Tensor((N_q, K), accum_dtype),
+            dQ: T.Tensor((N_q, H, D), dtype),
+            dK_fp32: T.Tensor((N_k, D), accum_dtype),
+            dW: T.Tensor((N_q, H), accum_dtype),
+            S_q_val: T.int32,
+            S_k_val: T.int32,
+            scale: T.float32,
+        ):
+            Indices_u64 = T.view(Indices, shape=(N_q, K // 2), dtype="uint64")
+            with T.MixedKernel(num_cores, sids=2) as (bx, sid):
+                # ----- L1 buffers -----
+                Q_l1 = T.alloc_l1((H, D), dtype)
+                K_l1 = T.alloc_l1((BK, D), dtype)
+                dA_l1 = T.alloc_l1((H, BK), dtype)
+
+                # ----- L0A / L0B / L0C buffers -----
+                a1_l0 = T.alloc_l0a((H, D), dtype)
+                a2_l0 = T.alloc_l0a((H, BK), dtype)
+                a3_l0 = T.alloc_l0a((BK, H), dtype)
+
+                b1_l0 = T.alloc_l0b((BK, D), dtype)
+                b2_l0 = T.view(b1_l0, shape=(D, BK))
+                b3_l0 = T.alloc_l0b((D, H), dtype)
+
+                A_l0c = T.alloc_l0c((H, BK), accum_dtype)
+                dQ_l0c = T.alloc_l0c((H, D), accum_dtype)
+                dK_l0c = T.alloc_l0c((BK, D), accum_dtype)
+
+                # ----- UB buffers per AIV -----
+                A_ub = T.alloc_shared((ROWS, BK), accum_dtype)
+                dK_ub = T.alloc_shared((HALF_BK, D), accum_dtype)
+                idx_ub = T.alloc_shared((128,), "int32")
+                meta_ub = T.alloc_shared((64,), accum_dtype)
+                if R_AIV > 0:
+                    K_ub = T.alloc_shared((R_AIV, D), dtype)
+                    pair_ub = T.alloc_shared((128,), "int32")
+                    pair_u64 = T.view(pair_ub, shape=(64,), dtype="uint64")
+                else:
+                    pair_ub = T.alloc_shared((64,), "int32")
+                    pair_u64 = T.view(pair_ub, shape=(32,), dtype="uint64")
+                dI_ub = T.alloc_shared((BK,), accum_dtype)
+                w_ub = T.alloc_shared((64,), accum_dtype)
+                w_scaled_ub = T.alloc_shared((64,), accum_dtype)
+                dw_ub = T.alloc_shared((64,), accum_dtype)
+                dw_out_ub = T.alloc_shared((64,), accum_dtype)
+
+                if BK == 128:
+                    dA_store_ub = T.alloc_shared((ROWS + 1, BK), dtype)
+                    T.annotate_layout({dA_store_ub: make_ascend_compact_nz_layout(dA_store_ub)})
+                else:
+                    dA_store_ub = T.alloc_shared((ROWS, BK), dtype)
+
+                ver_map = {
+                    Q_l1: 4,      # Stage 0 -> Stage 3 (& 3, 32 KiB L1)
+                    K_l1: 4,      # Stage 1 -> Stage 3 (& 3, 128 KiB L1)
+                    a1_l0: 1,
+                    b3_l0: 1,
+                    dQ_l0c: 1,
+                    w_ub: 4,      # Stage 0 -> Stage 3 (& 3)
+                    w_scaled_ub: 1,
+                    dw_ub: 1,
+                    dw_out_ub: 2,
+                    b1_l0: 2 if BK == 64 else (1, "auto"),
+                    dA_l1: 2,
+                    a2_l0: 2,
+                    a3_l0: 2,
+                    A_l0c: 2,
+                    dK_l0c: 2,
+                    A_ub: 2,
+                    dK_ub: 2,
+                    idx_ub: 8,    # Stage 0 -> Stage 4 (& 7)
+                    meta_ub: 8,   # Stage 0 -> Stage 4 (& 7)
+                    pair_ub: 8,   # Stage 0 -> Stage 4 (& 7)
+                    dI_ub: 8,     # Stage 0 -> Stage 3 (& 7)
+                    dA_store_ub: 2,
+                }
+                if R_AIV > 0:
+                    ver_map[K_ub] = 2  # Stage 1 -> Stage 2 (& 1)
+                T.annotate_buffer_versions(ver_map)
+
+                q_per_core = T.alloc_var("int32", init=N_q // num_cores)
+                q_rem = T.alloc_var("int32", init=N_q % num_cores)
+                q_start = T.alloc_var("int32", init=bx * q_per_core + T.min(bx, q_rem))
+                q_count = T.alloc_var("int32", init=q_per_core + T.if_then_else(bx < q_rem, 1, 0))
+                total_tiles = T.alloc_var("int32", init=q_count * NUM_K_TILES)
+                is_single_batch = T.alloc_var("int32", init=T.if_then_else(N_q == S_q_val, 1, 0))
+
+                for step in T.Pipelined(total_tiles, num_stages=5, annotations={"enable_offset": True}):
+                    qi = step >> TK_SHIFT
+                    tk = step & TK_MASK
+                    q_idx = q_start + qi
+                    k_off = tk * BK
+                    k_base = T.if_then_else(is_single_batch == 1, 0, (q_idx // S_q_val) * S_k_val)
+
+                    # Stage 0: AIC (Q prefetch + Indices DCache preload 1 full stage ahead!) ||
+                    #          AIV (W + Indices [NORMAL_FV] + dI + SIMD pair-sort/pack)
+                    with T.Stage(0):
+                        if tk == 0:
+                            T.copy(Q[q_idx, 0:H, 0:D], Q_l1, l2_cache_ctrl="NOTALLOC_DROP")
+                            T.copy(W[q_idx, sid * ROWS : (sid + 1) * ROWS], w_ub[0:ROWS], l2_cache_ctrl="NOTALLOC_DROP")
+                        for cl in T.unroll(R_AIC // 16):
+                            T.call_extern(
+                                "handle",
+                                "asc_datacache_preload",
+                                T.address_of(Indices_u64[q_idx, k_off >> 1]),
+                                T.int64(cl * 64),
+                            )
+                        T.copy(Indices[q_idx, k_off : k_off + BK], idx_ub[0:BK], l2_cache_ctrl="NORMAL_FV")
+                        T.copy(dI[q_idx, k_off : k_off + BK], dI_ub[0:BK], l2_cache_ctrl="NOTALLOC_DROP")
+                        if R_AIV > 0:
+                            analyze_idx_contiguity_coop(idx_ub, dI_ub, meta_ub, pair_ub, sid, S_k_val, k_base)
+                        else:
+                            analyze_idx_contiguity(idx_ub, dI_ub, meta_ub, pair_ub, sid, S_k_val, k_base)
+
+                    # Stage 1: 3-Way Cooperative K Gather: AIC [0:R_AIC] -> K_l1 || AIV0/1 [R_AIC:BK] -> K_ub
+                    with T.Stage(1):
+                        for _once_aic in T.serial(T.min(1, S_k_val)):
+                            aic_gather_k_to_l1(K_gm, Indices, Indices_u64, K_l1, q_idx, k_off, k_base, S_k_val)
+                        if R_AIV > 0:
+                            for _once_aiv in T.serial(T.min(1, S_k_val)):
+                                gather_tile_coop(K_gm, k_base, idx_ub, meta_ub, pair_u64, K_ub, sid, S_k_val)
+
+                    # Stage 2: AIV K_ub -> K_l1[R_AIC:BK] + AIC (Q_l1->a1_l0 + GEMM1 -> A_ub)
+                    with T.Stage(2):
+                        if tk == 0:
+                            T.copy(Q_l1, a1_l0)
+                        if R_AIV > 0:
+                            T.dual_copy(K_ub, K_l1[R_AIC:BK, 0:D])
+                        run_gemm1_only(K_l1, a1_l0, b1_l0, A_l0c, A_ub)
+
+                    # Stage 3: AIV SIMD + dA->L1 + AIC GEMM3/GEMM2 + direct AIC dQ store
+                    with T.Stage(3):
+                        if tk == 0:
+                            T.copy(Q_l1, b3_l0, transpose=True)
+                            init_query_state(w_ub, w_scaled_ub, dw_ub, scale)
+
+                        run_stage1_vec_gemm23(
+                            tk == 0, S_k_val, scale,
+                            A_ub, idx_ub, dI_ub, w_scaled_ub, dw_ub, dA_store_ub, dA_l1, K_l1,
+                            a2_l0, b2_l0, dQ_l0c, a3_l0, b3_l0, dK_l0c, dK_ub, None,
+                        )
+
+                        if tk == NUM_K_TILES - 1:
+                            T.copy(dQ_l0c, dQ[q_idx, 0:H, 0:D], l2_cache_ctrl="NOTALLOC_CI")
+                            with T.SimdVF():
+                                m16 = S.pset(32, "PAT_VL16")
+                                S.vsts(dw_out_ub[0], S.vld(dw_ub[0], "NORM"), m16, "NORM_B32")
+
+                    # Stage 4: AIV packed-uint64 MTE3 FP32 atomic scatter of dK_ub -> dK_fp32 + dW store
+                    with T.Stage(4):
+                        T.set_atomic("add", accum_dtype)
+                        for _once in T.serial(T.min(1, S_k_val)):
+                            if R_AIV > 0:
+                                scatter_tile_v3(
+                                    dK_ub, dK_fp32, k_base, idx_ub, meta_ub, pair_u64, sid, S_k_val,
+                                    pair_u64_offset=sid * (HALF_BK // 2),
+                                )
+                            else:
+                                scatter_tile_v3(dK_ub, dK_fp32, k_base, idx_ub, meta_ub, pair_u64, sid, S_k_val)
+                        T.set_atomic_none()
+                        if tk == NUM_K_TILES - 1:
+                            T.copy(dw_out_ub[0:ROWS], dW[q_idx, sid * ROWS : (sid + 1) * ROWS], l2_cache_ctrl="NOTALLOC_CI")
+
+        return main_v3_aic_gather
 
     if staged_pipeline and interleaved_pipeline:
         # V4 Single flattened 1D 5-stage T.Pipelined loop across ALL (q_count * NUM_K_TILES) tiles:
@@ -1372,6 +1905,8 @@ def _get_compiled_kernel(
     dk_l2_policy: str,
     k_l2_policy: str,
     pair_strided_dma: bool = True,
+    aic_gather: bool = False,
+    coop_aic_rows: int = 32,
 ):
     global _COMPILE_COUNT
     _COMPILE_COUNT += 1
@@ -1388,6 +1923,8 @@ def _get_compiled_kernel(
         dk_l2_policy=dk_l2_policy,
         k_l2_policy=k_l2_policy,
         pair_strided_dma=pair_strided_dma,
+        aic_gather=aic_gather,
+        coop_aic_rows=coop_aic_rows,
     )
     return tilelang.compile(prim_func, target="ascend", out_idx=[])
 
@@ -1421,6 +1958,8 @@ def lightning_indexer_sparse_bwd(
     dk_l2_policy: str = "NORMAL_FV",
     k_l2_policy: str = "NORMAL_FV",
     pair_strided_dma: bool = True,
+    aic_gather: bool = False,
+    coop_aic_rows: int = 32,
     use_tilelang_aux: bool = True,
     dq_out: Optional[torch.Tensor] = None,
     dk_out: Optional[torch.Tensor] = None,
@@ -1520,7 +2059,7 @@ def lightning_indexer_sparse_bwd(
     kernel = _get_compiled_kernel(
         H, D, K_dim, bk, num_cores, sorted_invalid_tail, num_stages,
         staged_pipeline, interleaved_pipeline, dk_l2_policy, k_l2_policy,
-        pair_strided_dma,
+        pair_strided_dma, aic_gather, coop_aic_rows,
     )
     kernel(
         q.view(N_q, H, D),

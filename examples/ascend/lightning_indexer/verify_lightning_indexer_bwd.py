@@ -263,6 +263,7 @@ def run_compile_checks(
     num_cores_list: tuple[int, ...] = (28, 32, 36),
     staged_pipeline: bool = True,
     interleaved_pipeline: bool = True,
+    aic_gather: bool = False,
     dump_source_dir: str | None = None,
 ) -> None:
     """Compile TileLang Ascend kernels to .o and audit generated CCE source (no NPU needed)."""
@@ -289,9 +290,13 @@ def run_compile_checks(
             print(f"  PASS aux {aux_name}: compiled cleanly ({len(aux_src)} chars, pure SIMD)")
 
     mode_tag = (
-        "v2_interleaved"
-        if (staged_pipeline and interleaved_pipeline)
-        else ("v1_staged" if staged_pipeline else "flat")
+        "v3_aic_gather"
+        if (staged_pipeline and interleaved_pipeline and aic_gather)
+        else (
+            "v2_interleaved"
+            if (staged_pipeline and interleaved_pipeline)
+            else ("v1_staged" if staged_pipeline else "flat")
+        )
     )
     configs = []
     for nc in num_cores_list:
@@ -305,6 +310,7 @@ def run_compile_checks(
                         sorted_invalid_tail=True,
                         staged_pipeline=staged_pipeline,
                         interleaved_pipeline=interleaved_pipeline,
+                        aic_gather=aic_gather,
                     ),
                 )
             )
@@ -365,6 +371,7 @@ def _check_case_npu(
     interleaved_pipeline: bool = True,
     dk_l2_policy: str = "NORMAL_FV",
     k_l2_policy: str = "NORMAL_FV",
+    aic_gather: bool = False,
     use_analytical_ref: bool = False,
     expect_all_zero: bool = False,
     zero_query_rows: list[tuple[int, int]] | None = None,
@@ -399,6 +406,7 @@ def _check_case_npu(
         interleaved_pipeline=interleaved_pipeline,
         dk_l2_policy=dk_l2_policy,
         k_l2_policy=k_l2_policy,
+        aic_gather=aic_gather,
         dq_out=dq_out,
         dk_out=dk_out,
         dw_out=dw_out,
@@ -460,6 +468,7 @@ def run_npu_verification(
     interleaved_pipeline: bool = True,
     dk_l2_policy: str = "NORMAL_FV",
     k_l2_policy: str = "NORMAL_FV",
+    aic_gather: bool = False,
     include_large: bool = True,
     bench: bool = False,
 ) -> None:
@@ -475,7 +484,7 @@ def run_npu_verification(
     print(
         f"=== Running NPU Accuracy Suite (num_cores={num_cores} AIC / {num_cores*2} AIV, "
         f"BK={bk}, staged={staged_pipeline}, interleaved={interleaved_pipeline}, "
-        f"k_l2={k_l2_policy}, dk_l2={dk_l2_policy}) ==="
+        f"aic_gather={aic_gather}, k_l2={k_l2_policy}, dk_l2={dk_l2_policy}) ==="
     )
     reset_compile_cache()
 
@@ -486,6 +495,7 @@ def run_npu_verification(
         interleaved_pipeline=interleaved_pipeline,
         dk_l2_policy=dk_l2_policy,
         k_l2_policy=k_l2_policy,
+        aic_gather=aic_gather,
     )
 
     # 1. Basic multi-batch + non-unit scale (gold-standard autograd ref)
@@ -711,6 +721,8 @@ def run_npu_profile_only(
     dk_l2_policy: str = "NORMAL_FV",
     k_l2_policy: str = "NORMAL_FV",
     pair_strided_dma: bool = True,
+    aic_gather: bool = False,
+    coop_aic_rows: int = 32,
     sorted_invalid_tail: bool = True,
     batch_size: int = 1,
     seq_q: int = 32768,
@@ -766,7 +778,7 @@ def run_npu_profile_only(
         f"  shape : B={B}, S_q={S_q}, S_k={S_k}, H={H}, D={D}, K={K}, "
         f"pattern={index_pattern}, sink_tokens={sink_tokens}\n"
         f"  config: num_cores={num_cores} AIC ({num_cores * 2} AIV), BK={bk}, "
-        f"staged={staged_pipeline}, interleaved={interleaved_pipeline}, "
+        f"staged={staged_pipeline}, interleaved={interleaved_pipeline}, aic_gather={aic_gather}, "
         f"k_l2={k_l2_policy}, dk_l2={dk_l2_policy}, sorted_tail={sorted_invalid_tail}\n"
         f"  iters : warmup={warmup}, repeat={repeat}"
     )
@@ -775,7 +787,7 @@ def run_npu_profile_only(
         kernel = _get_compiled_kernel(
             H, D, K, bk, num_cores, sorted_invalid_tail, 2,
             staged_pipeline, interleaved_pipeline, dk_l2_policy, k_l2_policy,
-            pair_strided_dma,
+            pair_strided_dma, aic_gather, coop_aic_rows,
         )
         q_flat = q.view(N_q, H, D)
         k_flat = k.view(N_k, D)
@@ -802,6 +814,8 @@ def run_npu_profile_only(
                 dk_l2_policy=dk_l2_policy,
                 k_l2_policy=k_l2_policy,
                 pair_strided_dma=pair_strided_dma,
+                aic_gather=aic_gather,
+                coop_aic_rows=coop_aic_rows,
                 dq_out=dq,
                 dk_out=dk,
                 dw_out=dw,
@@ -1115,6 +1129,8 @@ def compute_case_roofline_metrics(
     main_ms: float,
     full_ms: float,
     freq_ghz: float = 1.65,
+    aic_gather: bool = False,
+    coop_aic_rows: int = 32,
     aic_mad: float | None = None,
     aiv_mte2: float | None = None,
     aiv_mte3: float | None = None,
@@ -1158,7 +1174,8 @@ def compute_case_roofline_metrics(
     tiles_max = q_max * num_k_tiles
     dk_bytes_aiv = tiles_max * half_bk * eff_valid_ratio * D * 4
     dw_bytes_aiv = q_max * rows_per_aiv * 4
-    k_l1_bytes_aiv = tiles_max * half_bk * D * 2
+    r_aiv_k = ((bk - min(coop_aic_rows, bk)) // 2) if (aic_gather and bk == 128) else (0 if aic_gather else half_bk)
+    k_l1_bytes_aiv = tiles_max * r_aiv_k * D * 2
     da_l1_bytes_aiv = tiles_max * rows_per_aiv * bk * 2
     mte3_floor_ms = (
         (dk_bytes_aiv + dw_bytes_aiv) / (42.0 * freq_ghz * 1e6)
@@ -1217,6 +1234,8 @@ def run_npu_generalization_suite(
     dk_l2_policy: str = "NORMAL_FV",
     k_l2_policy: str = "NORMAL_FV",
     pair_strided_dma: bool = True,
+    aic_gather: bool = False,
+    coop_aic_rows: int = 32,
     sorted_invalid_tail: bool = True,
     check_accuracy: bool = True,
     acc_max_nq: int = 65536,
@@ -1243,7 +1262,7 @@ def run_npu_generalization_suite(
     print(
         f"=== Lightning Indexer Sparse Backward: Generalization & Bottleneck Suite ===\n"
         f"  config : num_cores={num_cores} AIC ({num_cores * 2} AIV), BK={bk}, "
-        f"staged={staged_pipeline}, interleaved={interleaved_pipeline}, "
+        f"staged={staged_pipeline}, interleaved={interleaved_pipeline}, aic_gather={aic_gather}, "
         f"k_l2={k_l2_policy}, dk_l2={dk_l2_policy}, freq={freq_ghz:.2f} GHz\n"
         f"  timing : backend={timing_backend} (warmup={warmup}, repeat={repeat}) | "
         f"accuracy={'ON (N_q<=' + str(acc_max_nq) + ')' if check_accuracy else 'OFF'} | cases={len(cases)}\n"
@@ -1328,6 +1347,8 @@ def run_npu_generalization_suite(
                 dk_l2_policy=dk_l2_policy,
                 k_l2_policy=k_l2_policy,
                 pair_strided_dma=pair_strided_dma,
+                aic_gather=aic_gather,
+                coop_aic_rows=coop_aic_rows,
                 dq_out=dq_out,
                 dk_out=dk_out,
                 dw_out=dw_out,
@@ -1364,7 +1385,7 @@ def run_npu_generalization_suite(
         kern = _get_compiled_kernel(
             H, D, K, bk, num_cores, sorted_invalid_tail, 2,
             staged_pipeline, interleaved_pipeline, dk_l2_policy, k_l2_policy,
-            pair_strided_dma,
+            pair_strided_dma, aic_gather, coop_aic_rows,
         )
         qf, kf, wf, ixf, dif = q.view(N_q, H, D), k.view(N_k, D), w.view(N_q, H), indices.view(N_q, K), dI.view(N_q, K)
         dqf, dkwsf, dwf = dq_out.view(N_q, H, D), dk_ws.view(N_k, D), dw_out.view(N_q, H)
@@ -1385,6 +1406,8 @@ def run_npu_generalization_suite(
                 dk_l2_policy=dk_l2_policy,
                 k_l2_policy=k_l2_policy,
                 pair_strided_dma=pair_strided_dma,
+                aic_gather=aic_gather,
+                coop_aic_rows=coop_aic_rows,
                 dq_out=dq_out,
                 dk_out=dk_out,
                 dw_out=dw_out,
@@ -1439,6 +1462,8 @@ def run_npu_generalization_suite(
             main_ms=main_ms,
             full_ms=full_ms,
             freq_ghz=freq_ghz,
+            aic_gather=aic_gather,
+            coop_aic_rows=coop_aic_rows,
             aic_mad=aic_mad,
             aiv_mte2=aiv_mte2,
             aiv_mte3=aiv_mte3,
@@ -1580,6 +1605,19 @@ def main() -> None:
         help="Enable V6 pair-sorted 2-row strided DMA (halves MTE2/MTE3 commands on random/scattered indices)",
     )
     parser.add_argument(
+        "--aic-gather",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable V9 3-way cooperative AIC+AIV K-gather pipeline (with AIC DCache preload)",
+    )
+    parser.add_argument(
+        "--coop-aic-rows",
+        type=int,
+        choices=(32, 64, 128),
+        default=32,
+        help="Rows per BK=128 tile gathered directly by AIC when --aic-gather is enabled (32=32+48+48, 64=64+32+32, 128=AIC-only)",
+    )
+    parser.add_argument(
         "--sorted-invalid-tail",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1668,6 +1706,7 @@ def main() -> None:
             num_cores_list=tuple(args.compile_cores),
             staged_pipeline=args.staged_pipeline,
             interleaved_pipeline=args.interleaved_pipeline,
+            aic_gather=args.aic_gather,
             dump_source_dir=args.dump_source,
         )
     elif args.mode == "npu":
@@ -1678,6 +1717,7 @@ def main() -> None:
             interleaved_pipeline=args.interleaved_pipeline,
             dk_l2_policy=args.dk_l2_policy,
             k_l2_policy=args.k_l2_policy,
+            aic_gather=args.aic_gather,
             include_large=not args.skip_large,
             bench=args.bench,
         )
@@ -1690,6 +1730,8 @@ def main() -> None:
             dk_l2_policy=args.dk_l2_policy,
             k_l2_policy=args.k_l2_policy,
             pair_strided_dma=args.pair_strided_dma,
+            aic_gather=args.aic_gather,
+            coop_aic_rows=args.coop_aic_rows,
             sorted_invalid_tail=args.sorted_invalid_tail,
             batch_size=args.batch_size,
             seq_q=args.seq_q,
@@ -1718,6 +1760,8 @@ def main() -> None:
             dk_l2_policy=args.dk_l2_policy,
             k_l2_policy=args.k_l2_policy,
             pair_strided_dma=args.pair_strided_dma,
+            aic_gather=args.aic_gather,
+            coop_aic_rows=args.coop_aic_rows,
             sorted_invalid_tail=args.sorted_invalid_tail,
             check_accuracy=args.check_accuracy,
             acc_max_nq=args.acc_max_nq,

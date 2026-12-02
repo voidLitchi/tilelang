@@ -24,12 +24,13 @@ DeepSeek-V4.1-Flash CSA2 / DSA sparse training backward propagation (v1.0 spec):
 
 ## Verified Real-Hardware Performance (`B=1, S_q=32768, S_k=16384, H=32, D=128, K=512`, `BK=128`)
 
-| Device & Cores | Pattern | Main Kernel (`msprof op`) | Full Op (L2-scrubbed) | Cube MFU (Main / Full) | `AIV MTE3` / `MTE2` |
+| Device & Cores | Pattern | Main Kernel (`msprof` / event) | Full Op (L2-scrubbed) | Cube MFU (Main / Full) | `AIV MTE3` / `MTE2` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Ascend 950DT (32 AIC / 64 AIV)** | `window_sink4` | **`2.527 ms`** (`2.449 ms` block) | **`2.754 ms`** (`min 2.627 ms`) | **`37.8%` / `34.7%`** (`163.2 / 149.7 TFLOPS`) | **`98.3%` / `91.5%`** |
-| **Ascend 950DT (32 AIC / 64 AIV)** | `scattered_sink4` | **`6.234 ms`** | **`6.320 ms`** | `15.3%` / `15.1%` (`66.1 / 65.2 TFLOPS`) | `52.0%` / `55.9%` |
-| **Ascend 950DT (28 AIC / 56 AIV)** | `window_sink4` (V4) | `2.859 ms` (`2.794 ms` block) | `2.964 ms` | `38.2%` / `36.8%` (`144.2 / 139.1 TFLOPS`) | `98.6%` / `91.4%` |
-| **Ascend 950PR (28 AIC / 56 AIV)** | `window_sink4` (V4) | `3.016 ms` (`2.870 ms` block) | `3.031 ms` | `36.2%` / `36.0%` (`136.7 / 136.1 TFLOPS`) | `97.4%` / `93.0%` |
+| **Ascend 950DT (32 AIC, V9.1 `--aic-gather`)** | `window_sink4` | **`2.492 ms`** (evt) | **`2.825 ms`** | **`38.3%` / `33.8%`** (`5.44 TB/s`) | `AIV M3=2.16 ms` (`90.5%` new flr) |
+| **Ascend 950DT (32 AIC, V9.1 `--aic-gather`)** | `mixed_spans` / `random` / `scattered` | **`3.514` / `3.655` / `3.650 ms`** (evt) | `3.914` / `4.140` / `4.137 ms` | **`27.2%` / `26.1%` / `26.2%`** | `AIV S=2.95 ms, AIC M2=2.31 ms` |
+| **Ascend 950DT (32 AIC, V7 default)** | `window_sink4` | **`2.554 ms`** (`2.477 ms` blk) | `2.911 ms` | **`38.5%` / `32.8%`** | **`97.1%` / `91.2%`** (`91.4%` flr) |
+| **Ascend 950DT (32 AIC, V7 default)** | `random` / `scattered` | **`4.169` / `4.185 ms`** (`4.089` evt) | `4.153` / `4.159 ms` | `22.9%` / `22.8%` | `54.4%` / `64.3%` (`SCAL=81.3%`) |
+| **Ascend 950PR (28 AIC, V4/V5)** | `window_sink4` | `2.971 ms` | `3.010 ms` | `36.7%` / `36.2%` (`4.57 TB/s`) | `97.0%` / `91.2%` (`89.9%` flr) |
 
 ## Usage
 
@@ -49,8 +50,11 @@ python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode 
 
 # 5. Generalization & bottleneck profiling suite (built-in 16 baseline+spectrum+boundary cases or custom --case)
 #    Prints main/full latency, total-time PIPE_MTE3 attainment%, MFU, aggregate BW, L2 WS, MTE2/MTE3/VEC ratios & bottleneck tag
+#    Default is V7 (2-AIV); add --aic-gather --coop-aic-rows 32 to benchmark V9.1 3-way cooperative AIC+AIV gather
 python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py \
-  --mode generalize --num-cores 28 --bk 128 --csv-out ./generalize_950pr_28aic.csv
+  --mode generalize --num-cores 28 --bk 128 --csv-out ./generalize_950pr_28aic_v7.csv
+python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py \
+  --mode generalize --num-cores 28 --bk 128 --aic-gather --coop-aic-rows 32 --csv-out ./generalize_950pr_28aic_v91.csv
 
 #    Quick 8-case spectrum run (window/mixed_spans/random_sorted/random/scattered + L2 spill + boundaries)
 #    or custom shapes ([name:]B,S_q,S_k[,pattern[,sink[,scale[,valid_ratio]]]]):
