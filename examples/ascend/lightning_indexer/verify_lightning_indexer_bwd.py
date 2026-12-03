@@ -10,22 +10,23 @@ Usage examples
    ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode cpu-ref``
 
 2. Local/remote offline CANN compilation & CCE audit (no NPU lock needed with TORCH_DEVICE_BACKEND_AUTOLOAD=0):
-   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode compile --num-cores 32``
-   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode compile --num-cores 28``
+   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode compile --compile-cores 28 32 36 --variant all``
+   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode compile --compile-cores 28 --variant v7``
 
-3. Full end-to-end Ascend 950DT NPU accuracy verification (wrap in ``npu-guard run``):
-   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode npu --num-cores 32 --bk 64``
-   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode npu --num-cores 28 --bk 128``
+3. Full end-to-end Ascend NPU accuracy verification (wrap in ``npu-guard run``):
+   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode npu --num-cores 32 --variant v7``
+   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode npu --num-cores 28 --variant v9_coop``
 
-4. NPU accuracy + AB/BA paired benchmark (comparing BK=64/128 and staged vs unstaged):
-   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode npu --num-cores 32 --bench``
+4. NPU accuracy + AB/BA paired benchmark (comparing ``v7`` vs ``v9_coop``):
+   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode npu --num-cores 32 --variant v7 --bench``
 
 5. Single-operator run-only mode without accuracy verification (for ``msprof op`` hardware pipeline capture):
-   ``msprof op --output=./msprof_li_bwd -- python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode profile --num-cores 28 --bk 128 --only-main-kernel``
+   ``msprof op --output=./msprof_li_bwd -- python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode profile --num-cores 28 --variant v7 --only-main-kernel``
 
-6. Generalization & bottleneck profiling suite (built-in baseline + boundary shapes, or custom ``--case``):
-   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode generalize --num-cores 28 --bk 128``
-   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode generalize --num-cores 28 --case 2,8192,16384,window,4 --case my_spill:1,16384,196608,window,4``
+6. Generalization & bottleneck profiling suite (built-in 16 baseline + boundary shapes, or custom ``--case``):
+   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode generalize --num-cores 28 --variant v7``
+   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode generalize --num-cores 28 --variant v9_coop --suite quick``
+   ``python examples/ascend/lightning_indexer/verify_lightning_indexer_bwd.py --mode generalize --num-cores 28 --variant v7 --case 2,8192,16384,window,4 --case my_spill:1,16384,196608,window,4``
 """
 
 from __future__ import annotations
@@ -261,14 +262,13 @@ def run_cpu_reference_checks() -> None:
 def run_compile_checks(
     *,
     num_cores_list: tuple[int, ...] = (28, 32, 36),
-    staged_pipeline: bool = True,
-    interleaved_pipeline: bool = True,
-    aic_gather: bool = False,
+    variant: str = "all",
     dump_source_dir: str | None = None,
 ) -> None:
-    """Compile TileLang Ascend kernels to .o and audit generated CCE source (no NPU needed)."""
+    """Compile TileLang Ascend target kernels to .o and audit generated CCE source (no NPU needed)."""
     import tilelang
     from examples.ascend.lightning_indexer.kernel import (
+        SUPPORTED_VARIANTS,
         build_cast_fp32_to_bf16_kernel,
         build_lightning_indexer_sparse_bwd_kernel,
         build_zero_fp32_kernel,
@@ -289,70 +289,35 @@ def run_compile_checks(
             assert "__simt__" not in aux_src and "asc_syncthreads" not in aux_src
             print(f"  PASS aux {aux_name}: compiled cleanly ({len(aux_src)} chars, pure SIMD)")
 
-    mode_tag = (
-        "v3_aic_gather"
-        if (staged_pipeline and interleaved_pipeline and aic_gather)
-        else (
-            "v2_interleaved"
-            if (staged_pipeline and interleaved_pipeline)
-            else ("v1_staged" if staged_pipeline else "flat")
-        )
-    )
-    configs = []
-    for nc in num_cores_list:
-        for bk in (64, 128):
-            configs.append(
-                (
-                    f"c{nc}_bk{bk}_{mode_tag}_early_exit",
-                    dict(
-                        BK=bk,
-                        num_cores=nc,
-                        sorted_invalid_tail=True,
-                        staged_pipeline=staged_pipeline,
-                        interleaved_pipeline=interleaved_pipeline,
-                        aic_gather=aic_gather,
-                    ),
-                )
-            )
-    # Also verify unsorted path on acceptance standard (32 AIC)
-    if 32 in num_cores_list and not staged_pipeline:
-        for bk in (64, 128):
-            configs.append(
-                (
-                    f"c32_bk{bk}_{mode_tag}_unsorted",
-                    dict(
-                        BK=bk,
-                        num_cores=32,
-                        sorted_invalid_tail=False,
-                        staged_pipeline=staged_pipeline,
-                        interleaved_pipeline=interleaved_pipeline,
-                    ),
-                )
-            )
+    variants = SUPPORTED_VARIANTS if variant == "all" else (variant,)
+    for var in variants:
+        for nc in num_cores_list:
+            label = f"c{nc}_{var}"
+            cfg = dict(num_cores=nc, variant=var)
+            print(f"=== Compiling Ascend kernel: {label} ({cfg}) ===")
+            prim = build_lightning_indexer_sparse_bwd_kernel(H=32, D=128, K=512, **cfg)
+            kernel = tilelang.compile(prim, target="ascend", out_idx=[])
+            src = kernel.get_kernel_source()
+            assert src and len(src) > 100, f"{label}: empty kernel source!"
 
-    for label, cfg in configs:
-        print(f"=== Compiling Ascend kernel: {label} ({cfg}) ===")
-        prim = build_lightning_indexer_sparse_bwd_kernel(H=32, D=128, K=512, **cfg)
-        kernel = tilelang.compile(prim, target="ascend", out_idx=[])
-        src = kernel.get_kernel_source()
-        assert src and len(src) > 100, f"{label}: empty kernel source!"
-
-        has_simt = ("__simt__" in src) or ("asc_syncthreads" in src)
-        assert not has_simt, f"{label}: unexpected SIMT codegen detected!"
-        assert "asc_set_atomic_add_float" in src, f"{label}: missing hardware FP32 atomic add!"
-        assert "asc_set_atomic_none" in src, f"{label}: missing asc_set_atomic_none restore!"
-        assert "vcadd" in src, f"{label}: missing SIMD vcadd reduction!"
-        assert "vcvt" in src, f"{label}: missing SIMD vcvt cast!"
-        if cfg["BK"] == 128:
+            has_simt = ("__simt__" in src) or ("asc_syncthreads" in src)
+            assert not has_simt, f"{label}: unexpected SIMT codegen detected!"
+            assert "asc_lock" not in src, f"{label}: unexpected asc_lock flag spill detected!"
+            assert "asc_set_atomic_add_float" in src, f"{label}: missing hardware FP32 atomic add!"
+            assert "asc_set_atomic_none" in src, f"{label}: missing asc_set_atomic_none restore!"
+            assert "vcadd" in src, f"{label}: missing SIMD vcadd reduction!"
+            assert "vcvt" in src, f"{label}: missing SIMD vcvt cast!"
             assert "vsstb" in src, f"{label}: missing compact-NZ SIMD vsstb packing!"
+            if var == "v9_coop":
+                assert "asc_datacache_preload" in src, f"{label}: missing AIC DCache preload!"
 
-        if out_dir is not None:
-            path = out_dir / f"lightning_indexer_sparse_bwd_{label}.cpp"
-            path.write_text(src, encoding="utf-8")
-            print(f"  Dumped source -> {path} ({len(src)} bytes)")
-        print(
-            f"  PASS: {label} compiled cleanly ({len(src)} chars, zero SIMT, SIMD + Cube + MTE3 atomic verified)"
-        )
+            if out_dir is not None:
+                path = out_dir / f"lightning_indexer_sparse_bwd_{label}.cpp"
+                path.write_text(src, encoding="utf-8")
+                print(f"  Dumped source -> {path} ({len(src)} bytes)")
+            print(
+                f"  PASS: {label} compiled cleanly ({len(src)} chars, zero SIMT, zero asc_lock, SIMD + Cube + MTE3 atomic verified)"
+            )
 
 
 def _check_case_npu(
@@ -364,14 +329,8 @@ def _check_case_npu(
     dI_cpu: torch.Tensor,
     *,
     scale: float = 1.0,
-    sorted_invalid_tail: bool = True,
-    bk: int = 128,
     num_cores: int = 32,
-    staged_pipeline: bool = True,
-    interleaved_pipeline: bool = True,
-    dk_l2_policy: str = "NORMAL_FV",
-    k_l2_policy: str = "NORMAL_FV",
-    aic_gather: bool = False,
+    variant: str = "v7",
     use_analytical_ref: bool = False,
     expect_all_zero: bool = False,
     zero_query_rows: list[tuple[int, int]] | None = None,
@@ -399,14 +358,8 @@ def _check_case_npu(
         dI,
         scale=scale,
         dk_workspace=dk_ws,
-        sorted_invalid_tail=sorted_invalid_tail,
-        bk=bk,
         num_cores=num_cores,
-        staged_pipeline=staged_pipeline,
-        interleaved_pipeline=interleaved_pipeline,
-        dk_l2_policy=dk_l2_policy,
-        k_l2_policy=k_l2_policy,
-        aic_gather=aic_gather,
+        variant=variant,
         dq_out=dq_out,
         dk_out=dk_out,
         dw_out=dw_out,
@@ -432,7 +385,7 @@ def _check_case_npu(
     print(
         f"\n[Case: {case_name}] B={q_cpu.shape[0]} S_q={q_cpu.shape[1]} S_k={k_cpu.shape[1]} "
         f"H={q_cpu.shape[2]} D={q_cpu.shape[3]} K={idx_cpu.shape[2]} "
-        f"cores={num_cores} bk={bk} staged={staged_pipeline} scale={scale:.4g}"
+        f"cores={num_cores} variant={variant} scale={scale:.4g}"
     )
     for name, act, ref in (("dq", dq_res_cpu, dq_ref), ("dk", dk_res_cpu, dk_ref), ("dw", dw_res_cpu, dw_ref)):
         m = compute_accuracy_metrics(name, act, ref)
@@ -462,17 +415,12 @@ def _check_case_npu(
 
 def run_npu_verification(
     *,
-    bk: int = 128,
     num_cores: int = 32,
-    staged_pipeline: bool = True,
-    interleaved_pipeline: bool = True,
-    dk_l2_policy: str = "NORMAL_FV",
-    k_l2_policy: str = "NORMAL_FV",
-    aic_gather: bool = False,
+    variant: str = "v7",
     include_large: bool = True,
     bench: bool = False,
 ) -> None:
-    """Run all Spec Section 6.2 & Eval-Invariant checks on Ascend 950DT NPU."""
+    """Run all Spec Section 6.2 & Eval-Invariant checks on Ascend 950 NPU."""
     import torch_npu  # noqa: F401
     from examples.ascend.lightning_indexer.kernel import (
         get_compile_count,
@@ -483,20 +431,11 @@ def run_npu_verification(
     H, D, K = 32, 128, 512
     print(
         f"=== Running NPU Accuracy Suite (num_cores={num_cores} AIC / {num_cores*2} AIV, "
-        f"BK={bk}, staged={staged_pipeline}, interleaved={interleaved_pipeline}, "
-        f"aic_gather={aic_gather}, k_l2={k_l2_policy}, dk_l2={dk_l2_policy}) ==="
+        f"variant={variant}, BK=128) ==="
     )
     reset_compile_cache()
 
-    common_kw = dict(
-        bk=bk,
-        num_cores=num_cores,
-        staged_pipeline=staged_pipeline,
-        interleaved_pipeline=interleaved_pipeline,
-        dk_l2_policy=dk_l2_policy,
-        k_l2_policy=k_l2_policy,
-        aic_gather=aic_gather,
-    )
+    common_kw = dict(num_cores=num_cores, variant=variant)
 
     # 1. Basic multi-batch + non-unit scale (gold-standard autograd ref)
     torch.manual_seed(42)
@@ -529,15 +468,15 @@ def run_npu_verification(
     dI_nan = torch.where(idx < 0, torch.full_like(dI, float("nan")), dI)
     _check_case_npu(
         "all_neg1_and_partial_73", q, k, w, idx, dI_nan,
-        scale=1.0, sorted_invalid_tail=True, zero_query_rows=[(0, 0), (0, 9), (0, 15)], **common_kw,
+        scale=1.0, zero_query_rows=[(0, 0), (0, 9), (0, 15)], **common_kw,
     )
 
-    # 4. Unsorted invalid (-1 and OOB >= S_k) with sorted_invalid_tail=False
+    # 4. Unsorted invalid (-1 and OOB >= S_k)
     idx_unsorted = make_unique_topk_indices(B, S_q, S_k, K, valid_counts=vc, seed=45, shuffle_invalid=True)
     idx_unsorted[0, 1, 0] = S_k + 17
     _check_case_npu(
         "unsorted_invalid_and_oob", q, k, w, idx_unsorted, dI,
-        scale=0.5, sorted_invalid_tail=False, zero_query_rows=[(0, 0), (0, 9), (0, 15)], **common_kw,
+        scale=0.5, zero_query_rows=[(0, 0), (0, 9), (0, 15)], **common_kw,
     )
 
     # 5. High-contention Sink Token Stress Test (indices[..., 0:4] = [0, 1, 2, 3])
@@ -631,10 +570,7 @@ def run_npu_verification(
             scale=1.0 / math.sqrt(D), use_analytical_ref=True, **common_kw,
         )
 
-    print(
-        f"\nALL NPU ACCURACY CHECKS PASSED (cores={num_cores}, BK={bk}, "
-        f"staged={staged_pipeline}, interleaved={interleaved_pipeline})!"
-    )
+    print(f"\nALL NPU ACCURACY CHECKS PASSED (cores={num_cores}, variant={variant}, BK=128)!")
 
     if bench:
         from tilelang.profiler import do_bench
@@ -653,9 +589,8 @@ def run_npu_verification(
         peak_tflops = {28: 378.0, 32: 432.0, 36: 486.0}.get(num_cores, 432.0 * num_cores / 32.0)
 
         candidates = [
-            ("bk128_v1_staged", dict(bk=128, staged_pipeline=True, interleaved_pipeline=False, dk_l2_policy="NORMAL_FV", k_l2_policy="NORMAL_LV")),
-            ("bk128_v5_5stage", dict(bk=128, staged_pipeline=True, interleaved_pipeline=True, dk_l2_policy="NORMAL_FV", k_l2_policy="NORMAL_FV")),
-            ("bk64_v5_5stage", dict(bk=64, staged_pipeline=True, interleaved_pipeline=True, dk_l2_policy="NORMAL_FV", k_l2_policy="NORMAL_FV")),
+            ("v7_aiv_gather", dict(variant="v7")),
+            ("v9_coop_gather", dict(variant="v9_coop")),
         ]
 
         patterns = [
@@ -714,16 +649,8 @@ def run_npu_verification(
 
 def run_npu_profile_only(
     *,
-    bk: int = 128,
     num_cores: int = 32,
-    staged_pipeline: bool = True,
-    interleaved_pipeline: bool = True,
-    dk_l2_policy: str = "NORMAL_FV",
-    k_l2_policy: str = "NORMAL_FV",
-    pair_strided_dma: bool = True,
-    aic_gather: bool = False,
-    coop_aic_rows: int = 32,
-    sorted_invalid_tail: bool = True,
+    variant: str = "v7",
     batch_size: int = 1,
     seq_q: int = 32768,
     seq_k: int = 16384,
@@ -733,7 +660,7 @@ def run_npu_profile_only(
     repeat: int = 1,
     only_main_kernel: bool = False,
 ) -> None:
-    """Launch a single operator configuration on NPU with zero accuracy verification.
+    """Launch a single target variant on NPU with zero accuracy verification.
 
     Designed for direct wrapping under ``msprof op`` so hardware pipe timelines
     and counters can be captured without CPU reference or multi-case overhead.
@@ -777,18 +704,12 @@ def run_npu_profile_only(
         f"=== NPU Profile-Only Launch ({scope_desc}) ===\n"
         f"  shape : B={B}, S_q={S_q}, S_k={S_k}, H={H}, D={D}, K={K}, "
         f"pattern={index_pattern}, sink_tokens={sink_tokens}\n"
-        f"  config: num_cores={num_cores} AIC ({num_cores * 2} AIV), BK={bk}, "
-        f"staged={staged_pipeline}, interleaved={interleaved_pipeline}, aic_gather={aic_gather}, "
-        f"k_l2={k_l2_policy}, dk_l2={dk_l2_policy}, sorted_tail={sorted_invalid_tail}\n"
+        f"  config: num_cores={num_cores} AIC ({num_cores * 2} AIV), variant={variant}, BK=128\n"
         f"  iters : warmup={warmup}, repeat={repeat}"
     )
 
     if only_main_kernel:
-        kernel = _get_compiled_kernel(
-            H, D, K, bk, num_cores, sorted_invalid_tail, 2,
-            staged_pipeline, interleaved_pipeline, dk_l2_policy, k_l2_policy,
-            pair_strided_dma, aic_gather, coop_aic_rows,
-        )
+        kernel = _get_compiled_kernel(H, D, K, num_cores, variant)
         q_flat = q.view(N_q, H, D)
         k_flat = k.view(N_k, D)
         w_flat = w.view(N_q, H)
@@ -806,16 +727,8 @@ def run_npu_profile_only(
                 q, k, w, idx, dI,
                 scale=scale,
                 dk_workspace=dk_ws,
-                sorted_invalid_tail=sorted_invalid_tail,
-                bk=bk,
                 num_cores=num_cores,
-                staged_pipeline=staged_pipeline,
-                interleaved_pipeline=interleaved_pipeline,
-                dk_l2_policy=dk_l2_policy,
-                k_l2_policy=k_l2_policy,
-                pair_strided_dma=pair_strided_dma,
-                aic_gather=aic_gather,
-                coop_aic_rows=coop_aic_rows,
+                variant=variant,
                 dq_out=dq,
                 dk_out=dk,
                 dw_out=dw,
@@ -1227,16 +1140,8 @@ def compute_case_roofline_metrics(
 def run_npu_generalization_suite(
     cases: list[GeneralizeCase],
     *,
-    bk: int = 128,
     num_cores: int = 28,
-    staged_pipeline: bool = True,
-    interleaved_pipeline: bool = True,
-    dk_l2_policy: str = "NORMAL_FV",
-    k_l2_policy: str = "NORMAL_FV",
-    pair_strided_dma: bool = True,
-    aic_gather: bool = False,
-    coop_aic_rows: int = 32,
-    sorted_invalid_tail: bool = True,
+    variant: str = "v7",
     check_accuracy: bool = True,
     acc_max_nq: int = 65536,
     timing_backend: str = "auto",
@@ -1256,14 +1161,15 @@ def run_npu_generalization_suite(
     )
 
     assert torch.npu.is_available(), "torch.npu is not available in this environment."
-    H, D, K = 32, 128, 512
+    H, D, K, bk = 32, 128, 512, 128
+    aic_gather = (variant == "v9_coop")
+    coop_aic_rows = 32
     reset_compile_cache()
 
     print(
         f"=== Lightning Indexer Sparse Backward: Generalization & Bottleneck Suite ===\n"
-        f"  config : num_cores={num_cores} AIC ({num_cores * 2} AIV), BK={bk}, "
-        f"staged={staged_pipeline}, interleaved={interleaved_pipeline}, aic_gather={aic_gather}, "
-        f"k_l2={k_l2_policy}, dk_l2={dk_l2_policy}, freq={freq_ghz:.2f} GHz\n"
+        f"  config : num_cores={num_cores} AIC ({num_cores * 2} AIV), variant={variant}, BK=128, "
+        f"freq={freq_ghz:.2f} GHz\n"
         f"  timing : backend={timing_backend} (warmup={warmup}, repeat={repeat}) | "
         f"accuracy={'ON (N_q<=' + str(acc_max_nq) + ')' if check_accuracy else 'OFF'} | cases={len(cases)}\n"
         f"  note   : Attain% = PIPE_MTE3 CANN-INI model floor (42/128 B/cyc) / TOTAL runtime (main or full)."
@@ -1339,16 +1245,8 @@ def run_npu_generalization_suite(
                 q, k, w, indices, dI,
                 scale=case.scale,
                 dk_workspace=dk_ws,
-                sorted_invalid_tail=sorted_invalid_tail,
-                bk=bk,
                 num_cores=num_cores,
-                staged_pipeline=staged_pipeline,
-                interleaved_pipeline=interleaved_pipeline,
-                dk_l2_policy=dk_l2_policy,
-                k_l2_policy=k_l2_policy,
-                pair_strided_dma=pair_strided_dma,
-                aic_gather=aic_gather,
-                coop_aic_rows=coop_aic_rows,
+                variant=variant,
                 dq_out=dq_out,
                 dk_out=dk_out,
                 dw_out=dw_out,
@@ -1382,11 +1280,7 @@ def run_npu_generalization_suite(
             dk_ws = torch.zeros((B, S_k, D), dtype=torch.float32).to("npu")
 
         # 2. Timing & Hardware Pipe Profiling (Main Kernel + Full Op)
-        kern = _get_compiled_kernel(
-            H, D, K, bk, num_cores, sorted_invalid_tail, 2,
-            staged_pipeline, interleaved_pipeline, dk_l2_policy, k_l2_policy,
-            pair_strided_dma, aic_gather, coop_aic_rows,
-        )
+        kern = _get_compiled_kernel(H, D, K, num_cores, variant)
         qf, kf, wf, ixf, dif = q.view(N_q, H, D), k.view(N_k, D), w.view(N_q, H), indices.view(N_q, K), dI.view(N_q, K)
         dqf, dkwsf, dwf = dq_out.view(N_q, H, D), dk_ws.view(N_k, D), dw_out.view(N_q, H)
 
@@ -1398,16 +1292,8 @@ def run_npu_generalization_suite(
                 q, k, w, indices, dI,
                 scale=case.scale,
                 dk_workspace=dk_ws,
-                sorted_invalid_tail=sorted_invalid_tail,
-                bk=bk,
                 num_cores=num_cores,
-                staged_pipeline=staged_pipeline,
-                interleaved_pipeline=interleaved_pipeline,
-                dk_l2_policy=dk_l2_policy,
-                k_l2_policy=k_l2_policy,
-                pair_strided_dma=pair_strided_dma,
-                aic_gather=aic_gather,
-                coop_aic_rows=coop_aic_rows,
+                variant=variant,
                 dq_out=dq_out,
                 dk_out=dk_out,
                 dw_out=dw_out,
@@ -1570,7 +1456,16 @@ def main() -> None:
             "generalize (built-in or custom --case accuracy + bottleneck profiling suite)"
         ),
     )
-    parser.add_argument("--bk", type=int, choices=(64, 128), default=128, help="K-tile size for NPU/profile/generalize mode")
+    parser.add_argument(
+        "--variant",
+        choices=("v7", "v9_coop", "all"),
+        default="v7",
+        help=(
+            "Target kernel variant: v7 (pure-AIV 5-stage, default), "
+            "v9_coop (3-way 32+48+48 AIC+AIV cooperative gather), "
+            "or all (compile both variants in --mode compile)"
+        ),
+    )
     parser.add_argument(
         "--num-cores",
         type=int,
@@ -1584,47 +1479,8 @@ def main() -> None:
         default=[28, 32, 36],
         help="Core counts to compile and audit in --mode compile",
     )
-    parser.add_argument(
-        "--staged-pipeline",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Enable cross-iteration pipeline overlap",
-    )
-    parser.add_argument(
-        "--interleaved-pipeline",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Enable V5 5-stage cross-query flattened pipeline with SIMD contiguity analyzer",
-    )
-    parser.add_argument("--dk-l2-policy", type=str, default="NORMAL_FV", help="L2 store policy for dK_fp32 atomic scatter")
-    parser.add_argument("--k-l2-policy", type=str, default="NORMAL_FV", help="L2 load policy for K gather")
-    parser.add_argument(
-        "--pair-strided-dma",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Enable V6 pair-sorted 2-row strided DMA (halves MTE2/MTE3 commands on random/scattered indices)",
-    )
-    parser.add_argument(
-        "--aic-gather",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Enable V9 3-way cooperative AIC+AIV K-gather pipeline (with AIC DCache preload)",
-    )
-    parser.add_argument(
-        "--coop-aic-rows",
-        type=int,
-        choices=(32, 64, 128),
-        default=32,
-        help="Rows per BK=128 tile gathered directly by AIC when --aic-gather is enabled (32=32+48+48, 64=64+32+32, 128=AIC-only)",
-    )
-    parser.add_argument(
-        "--sorted-invalid-tail",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Enable sorted invalid-tail early exit (effective in --no-staged-pipeline mode)",
-    )
     parser.add_argument("--skip-large", action="store_true", help="Skip 32K/16K case in NPU mode")
-    parser.add_argument("--bench", action="store_true", help="Run AB/BA latency + msprof benchmark after NPU accuracy")
+    parser.add_argument("--bench", action="store_true", help="Run AB/BA v7 vs v9_coop benchmark after NPU accuracy")
     parser.add_argument("--dump-source", type=str, default=None, help="Directory to save generated CCE sources in compile mode")
     # Profile-only options (for msprof op capture)
     parser.add_argument("--batch-size", type=int, default=1, help="Batch size B for --mode profile")
@@ -1649,7 +1505,7 @@ def main() -> None:
         "--suite",
         choices=("all", "quick"),
         default="all",
-        help="Built-in case set for --mode generalize when no --case is given (default: all 13 cases)",
+        help="Built-in case set for --mode generalize when no --case is given (default: all 16 cases)",
     )
     parser.add_argument(
         "--case",
@@ -1704,35 +1560,24 @@ def main() -> None:
     elif args.mode == "compile":
         run_compile_checks(
             num_cores_list=tuple(args.compile_cores),
-            staged_pipeline=args.staged_pipeline,
-            interleaved_pipeline=args.interleaved_pipeline,
-            aic_gather=args.aic_gather,
+            variant=args.variant,
             dump_source_dir=args.dump_source,
         )
     elif args.mode == "npu":
+        if args.variant == "all":
+            raise ValueError("--variant all is only valid for --mode compile; pick v7 or v9_coop.")
         run_npu_verification(
-            bk=args.bk,
             num_cores=args.num_cores,
-            staged_pipeline=args.staged_pipeline,
-            interleaved_pipeline=args.interleaved_pipeline,
-            dk_l2_policy=args.dk_l2_policy,
-            k_l2_policy=args.k_l2_policy,
-            aic_gather=args.aic_gather,
+            variant=args.variant,
             include_large=not args.skip_large,
             bench=args.bench,
         )
     elif args.mode == "profile":
+        if args.variant == "all":
+            raise ValueError("--variant all is only valid for --mode compile; pick v7 or v9_coop.")
         run_npu_profile_only(
-            bk=args.bk,
             num_cores=args.num_cores,
-            staged_pipeline=args.staged_pipeline,
-            interleaved_pipeline=args.interleaved_pipeline,
-            dk_l2_policy=args.dk_l2_policy,
-            k_l2_policy=args.k_l2_policy,
-            pair_strided_dma=args.pair_strided_dma,
-            aic_gather=args.aic_gather,
-            coop_aic_rows=args.coop_aic_rows,
-            sorted_invalid_tail=args.sorted_invalid_tail,
+            variant=args.variant,
             batch_size=args.batch_size,
             seq_q=args.seq_q,
             seq_k=args.seq_k,
@@ -1743,6 +1588,8 @@ def main() -> None:
             only_main_kernel=args.only_main_kernel,
         )
     elif args.mode == "generalize":
+        if args.variant == "all":
+            raise ValueError("--variant all is only valid for --mode compile; pick v7 or v9_coop.")
         cases_to_run: list[GeneralizeCase] = []
         if not args.case or args.include_builtin:
             if args.suite == "quick":
@@ -1753,16 +1600,8 @@ def main() -> None:
             cases_to_run.extend(parse_custom_case(spec) for spec in args.case)
         run_npu_generalization_suite(
             cases_to_run,
-            bk=args.bk,
             num_cores=args.num_cores,
-            staged_pipeline=args.staged_pipeline,
-            interleaved_pipeline=args.interleaved_pipeline,
-            dk_l2_policy=args.dk_l2_policy,
-            k_l2_policy=args.k_l2_policy,
-            pair_strided_dma=args.pair_strided_dma,
-            aic_gather=args.aic_gather,
-            coop_aic_rows=args.coop_aic_rows,
-            sorted_invalid_tail=args.sorted_invalid_tail,
+            variant=args.variant,
             check_accuracy=args.check_accuracy,
             acc_max_nq=args.acc_max_nq,
             timing_backend=args.timing_backend,

@@ -16,12 +16,13 @@ def test_cpu_reference_and_gradcheck():
     run_cpu_reference_checks()
 
 
-def test_ascend_compile_and_codegen_audit():
-    run_compile_checks(num_cores_list=(28, 32, 36), staged_pipeline=True)
+@pytest.mark.parametrize("variant", ["v7", "v9_coop"])
+def test_ascend_compile_and_codegen_audit(variant):
+    run_compile_checks(num_cores_list=(28, 32, 36), variant=variant)
 
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("num_cores", [28, 32])
-@pytest.mark.parametrize("bk", [64, 128])
-def test_npu_accuracy(num_cores, bk):
-    run_npu_verification(bk=bk, num_cores=num_cores, include_large=False, bench=False)
+@pytest.mark.parametrize("variant", ["v7", "v9_coop"])
+def test_npu_accuracy(num_cores, variant):
+    run_npu_verification(num_cores=num_cores, variant=variant, include_large=False, bench=False)

@@ -12,6 +12,10 @@ from .reference import (
 )
 
 _KERNEL_EXPORTS = (
+    "SUPPORTED_NUM_CORES",
+    "SUPPORTED_VARIANTS",
+    "build_lightning_indexer_bwd_v7_kernel",
+    "build_lightning_indexer_bwd_v9_coop_kernel",
     "build_lightning_indexer_sparse_bwd_kernel",
     "get_compile_count",
     "lightning_indexer_sparse_bwd",
@@ -21,6 +25,10 @@ _KERNEL_EXPORTS = (
 __all__ = [
     "AccuracyMetrics",
     "SPEC_THRESHOLDS",
+    "SUPPORTED_NUM_CORES",
+    "SUPPORTED_VARIANTS",
+    "build_lightning_indexer_bwd_v7_kernel",
+    "build_lightning_indexer_bwd_v9_coop_kernel",
     "build_lightning_indexer_sparse_bwd_kernel",
     "compute_accuracy_metrics",
     "get_compile_count",
