@@ -17,8 +17,10 @@ def predict_path(b, t, h, d, dv, dtype, use_qk_l2norm, use_gate_in_kernel, lower
     if d in (64, 128) and dv in (64, 128) and dtype_str in ("float16", "bfloat16"):
         if t == 1:
             return "kda_decode"
-        if t >= 32 and b * h <= 32 and use_qk_l2norm and (not use_gate_in_kernel or float(lower_bound) >= -5.0):
-            return "kda_ring" if d == 128 else "kda_chunk"
+        if t >= 32 and use_qk_l2norm and (not use_gate_in_kernel or float(lower_bound) >= -5.0):
+            if d == 128:
+                return "kda_ring(P=1)" if (dv == 128 and b * h > 16) else "kda_ring(P=2)"
+            return "kda_chunk"
     return "kda_packed"
 
 
@@ -276,10 +278,13 @@ def run_dynamic_zero_recompile(device):
         (1, 64, 8),
         (2, 95, 4),
         (1, 129, 16),
+        (5, 64, 8),
+        (2, 77, 24),
     )
     with patch.object(tilelang, "compile", wraps=tilelang.compile) as compile_kernel:
         for d in (64, 128):
             before = compile_kernel.call_count
+            expected_kernels = 4 if d == 128 else 3
             precompile(
                 d,
                 d,
@@ -291,8 +296,8 @@ def run_dynamic_zero_recompile(device):
                 has_dt_bias=True,
                 beta_is_logit=True,
             )
-            assert compile_kernel.call_count == before + 3, (
-                f"Expected 3 compilations for D={d}, got {compile_kernel.call_count - before}"
+            assert compile_kernel.call_count == before + expected_kernels, (
+                f"Expected {expected_kernels} compilations for D={d}, got {compile_kernel.call_count - before}"
             )
             prepared = compile_kernel.call_count
             for b, t, h in shapes:
@@ -312,7 +317,10 @@ def run_dynamic_zero_recompile(device):
                     check_two_stage=False,
                 )
                 assert compile_kernel.call_count == prepared, f"Unexpected recompile at {(b, t, h, d)}"
-            print(f"PASS dynamic_zero_recompile D={d}: 3 precompiled kernels, 0 additional compilations", flush=True)
+            print(
+                f"PASS dynamic_zero_recompile D={d}: {expected_kernels} precompiled kernels, 0 additional compilations",
+                flush=True,
+            )
 
 
 def run_validation_errors(device):

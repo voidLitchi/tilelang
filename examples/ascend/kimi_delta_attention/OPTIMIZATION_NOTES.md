@@ -62,14 +62,27 @@
 - **How**：在全部 3 條動態路徑（4 個 `@T.prim_func`：`kda_packed`、`kda_decode`、`kda_ring`、`kda_chunk`）的 AIV `SimdVF` 中嵌入無溢位 FP32 `sigmoid` 與門控縮放，保持首塊 `pad > 0` 與非 64 對齊尾端 lane 的單位轉移語意；同步擴展 `precompile()` 介面支援融合開關。
 - **Effect**：`verified`（Ascend 950DT 實卡 NPU 4 驗證全數通過：`smoke.py` D64/D128 各 11 組動態形狀 0 重編通過；`test_kda_fused_gate.py` 涵蓋 D64/D128 各 12 組全融合動態形狀 0 重編 + 20 組開關/dtype/非對齊/極值/回退兩段式對照 + 7 組異常校驗全數通過，FP32 `final_state` 較 CPU FP64 最大絕對誤差 $\le 6.30 \times 10^{-8}$）。尚未對新增門控指令與排程做微調。
 
-### 3.2 待辦性能優化方向（供後續迭代）
+### 3.2 已完成優化（Round 1：解除 `B*H <= 32` 限制 + 啟用動態 `full_head` `P=1`）
 
-以下為已識別的高價值優化項，按預估收益與推理框架落地優先順序排列：
+- **Why**：
+  1. 原 V26 因 `beta` UB 固定為 `(C, 32)` 而將 `chunked` 限制在 `B * H <= 32`，導致 `B5_T8192` 在 `H >= 8` 時全部掉回純 Vector `kda_packed`（5×–8× 性能斷崖）。
+  2. 原 V26 動態模式關閉了 `full_head`（`P=1`），使 `B * H > 16` 強行跑 `P=2` 導致 Gram 重算兩遍（有效 FP32 Cube MFU 上限被壓至 87.5%），且單塊 Cube 較短無法掩蓋融合 `activate_g` 的 Vector 開銷。
+- **How**：
+  - 將 `kda_ring` 與 `kda_chunk` 的 `beta` UB 改為單頭 `(C, 8)`（按 `Beta[b, off:off+C, h:h+1]` 搬運，`solve` 讀 `beta[row, 0]`），移除 `_kernel` 中 `b * h <= 32` 的限制。
+  - 在 `chunked` 新增 `full_head_mode` 參數，當 `D == V == 128` 且 `B * H > 16` 時自動選用動態 `full_head=True`（`panel=128, P=1`）；`precompile` 為 D128 預編譯 4 核（D64 維持 3 核），零執行期重編。
+- **Effect**：`improved`（Ascend 950DT_9582 NPU 4 純硬體 `torch_npu.profiler` 實測 + `smoke.py` / `test_kda_fused_gate.py` 全量精度與 0 重編回歸通過，全 FP32 Cube 口徑 `7 B H T D V / 27.0336 TFLOPS`）：
+  - `B5_T8192_H32_D128`：`49.16 ms → 6.11 ms`（**8.05× 加速**），Fused MFU 達 **91.04%**（Unfused **97.40%**），Fused 較兩段式淨加速 **1.21×**。
+  - `B5_T8192_H16_D128`：`24.55 ms → 3.66 ms`（**6.71× 加速**），Fused MFU **76.03%**（3 waves 核占比上限 83.3%），較兩段式 **1.16×**。
+  - `B5_T8192_H8_D128`：`12.32 ms → 2.43 ms`（**5.06× 加速**），Fused MFU **57.09%**（2 waves 核占比上限 62.5%），較兩段式 **1.11×**。
+  - `B5_T8192_H4/H6_D128`：`2.04 ms → 1.22 ms`（**1.67× 加速**，2 waves → 1 wave），`H6` Fused MFU 達 **85.26%**（較兩段式 **1.19×**）。
+  - `B5_T153600_H4/H8/H16_D128`：`22.83 / 45.48 / 68.31 ms`（與 `T=8192` 嚴格呈 `18.75×` 線性擴展，無衰減），Fused MFU **57.09% / 57.32% / 76.31%**（均達對應 wave 核占比天花板的 **91%+**），較兩段式 **1.10×–1.16×**。
+  - **新發現邊界（大張量索引溢位）**：當 `B * T * H * D > 2^31 - 1`（例如 `B5_T153600_H32_D128` = `3.15B` 元素）時，預設 `int32` 動態索引會溢位；後續支援該級別單次呼叫須將動態軸與索引切為 `int64`（或於框架側按 `T` 切塊低於 `2^31` 元素）。
 
-1. **【高優先】解除 `chunked` Prefill 的 `B * H <= 32` 限制（讓大頭數 / 多 batch Prefill 也能上 Cube）**
-   - **Why**：目前 `chunked` 將 `beta` UB 固定開為 `(32, 32)` 並按 `Beta[b, off:off+C, :]` 整行搬運，導致準入條件被迫限制在 `B * H <= 32`。當模型單卡頭數 `H = 32` 且 `B > 1`（或 `H > 32`）時，Prefill 會整體退回不含 Cube 的純 Vector `kda_packed`，長序列吞吐大幅下降。
-   - **How**：比照 V26 在 `kda_packed` 中的做法，將 `chunked` 的 `beta` UB 改為固定 `(C, 8)`（32 B 對齊），每個 block 只拷貝自身負責的 `Beta[b, off:off+C, h:h+1]` 到 `beta[:, :1]`，並同步解除 `B * H <= 32` 門檻（可依總 head 數合理分波執行）。
-   - **預期收益**：多 batch 或 `H > 32` 的長序列 Prefill 從純 Vector 切回 Cube+Vector 混合核，獲得顯著加速。
+### 3.3 後續待辦性能優化方向（Roadmap）
+
+1. **【高優先】支援 `int64` 張量索引以覆蓋 `> 2^31` 元素超長上下文（如 `B5_T153600_H32`）**
+   - **Why**：`B=5, T=153600, H=32, D=128` 總元素數達 `3.15 × 10^9 > INT32_MAX`，預設 `int32` 動態軸偏移會發生有號 32 位元溢位。
+   - **How**：將 `chunked` / `packed` 的動態軸與地址偏移驗證切為 `int64`（或由入口自動按 chunk 切分 `T` 串聯 `state`）。
 
 2. **【高優先】對接推理框架的 `state_indices` 原地狀態池與 `cu_seqlens` 變長混批**
    - **Why**：

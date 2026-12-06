@@ -55,14 +55,15 @@ if __name__ == "__main__":
     with patch.object(tilelang, "compile", wraps=tilelang.compile) as compile_kernel:
         for d in (64, 128):
             before = compile_kernel.call_count
+            expected_kernels = 4 if d == 128 else 3
             precompile(d, d, torch.bfloat16, device=device)
-            assert compile_kernel.call_count == before + 3
+            assert compile_kernel.call_count == before + expected_kernels
             prepared = compile_kernel.call_count
             for b, t, h in (
                 (1, 1, 4), (1, 64, 8), (2, 31, 16), (3, 1, 16),
                 (1, 32, 32), (1, 33, 33), (2, 95, 4), (1, 2, 8),
-                (65, 1, 16), (1, 129, 16), (1, 1, 1),
+                (65, 1, 16), (1, 129, 16), (1, 1, 1), (5, 64, 8),
             ):
                 run(device, "decode" if t == 1 else "prefill", b, t, h, d)
                 assert compile_kernel.call_count == prepared, (b, t, h, d)
-            print(f"D={d}: 3 precompiled kernels, 0 additional compilations", flush=True)
+            print(f"D={d}: {expected_kernels} precompiled kernels, 0 additional compilations", flush=True)

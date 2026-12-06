@@ -787,6 +787,7 @@ def chunked(
     Vdim=128,
     *,
     exchange=False,
+    full_head_mode=None,
     use_gate=False,
     lower_bound=0.0,
     has_a_log=False,
@@ -811,7 +812,10 @@ def chunked(
     # On 32-Cube devices a 64-column split needs two waves above 16
     # heads. Cover the entire head in one block there, sharing Gram,
     # normalized Q/K and both gate prefixes across all value columns.
-    full_head = not dynamic and D == Vdim == 128 and L >= 64 and 16 < B * H <= 32
+    if full_head_mode is not None:
+        full_head = bool(full_head_mode) and D == Vdim == 128
+    else:
+        full_head = not dynamic and D == Vdim == 128 and L >= 64 and 16 < B * H <= 32
     panel = 128 if full_head else 64
     lanes = panel // 2
     panels = Vdim // panel
@@ -1036,7 +1040,7 @@ def chunked(
                 q_or_k = T.alloc_shared((2, C, D), dtype)
                 g = T.alloc_shared((2, C, D), "float32")
                 v = T.alloc_shared((C, 64), dtype)
-                beta = T.alloc_shared((C, 32 if dynamic else H), "float32")
+                beta = T.alloc_shared((C, 8 if dynamic else H), "float32")
                 a = T.alloc_shared((C + 1, D * 2), "float32")
                 anchor = T.alloc_shared((1, D), "float32")
                 if has_dt_bias:
@@ -1273,7 +1277,10 @@ def chunked(
                                 T.ascend_set_flag("MTE2_V", 3)
                         if step > 0:
                             T.ascend_wait_flag("V_MTE2", 2)
-                            T.copy(Beta[b, off : off + C, :], beta[:, :H])
+                            if dynamic:
+                                T.copy(Beta[b, off : off + C, h : h + 1], beta[:, :1])
+                            else:
+                                T.copy(Beta[b, off : off + C, :], beta[:, :H])
                             T.copy(V[b, off : off + C, h, col : col + lanes], v[:, :lanes])
                             if exchange:
                                 T.ascend_cross_core_wait_flag(4, "PIPE_MTE2", 2 + cur)
@@ -1343,7 +1350,7 @@ def chunked(
                             if not exchange:
                                 T.ascend_cross_core_wait_flag(4, "PIPE_V", 2 + cur)
                             T.ascend_cross_core_wait_flag(4, "PIPE_V", 7)
-                            solve(cur, v, beta, h, gram, proj, delta, dt)
+                            solve(cur, v, beta, 0 if dynamic else h, gram, proj, delta, dt)
                             T.ascend_set_flag("V_MTE2", 2)
                             sync("V_MTE3", 4)
                             T.dual_copy(dt[:C, :], dl)
@@ -1435,7 +1442,7 @@ def chunked(
             k = T.alloc_shared((1, C, D), dtype)
             g = T.alloc_shared((1, C, D), "float32")
             v = T.alloc_shared((C, 64), dtype)
-            beta = T.alloc_shared((C, 32 if dynamic else H), "float32")
+            beta = T.alloc_shared((C, 8 if dynamic else H), "float32")
             a = T.alloc_shared((C + 1, D * 2), "float32")
             anchor = T.alloc_shared((1, D), "float32")
             if use_gate:
@@ -1539,7 +1546,10 @@ def chunked(
                 # and store only the prefix. Later blocks are full.
                 off = T.max(t * C - pad, 0) if dynamic or pad else t * C
                 with T.Stage(2):
-                    T.copy(Beta[b, off : off + C, :], beta[:, :H])
+                    if dynamic:
+                        T.copy(Beta[b, off : off + C, h : h + 1], beta[:, :1])
+                    else:
+                        T.copy(Beta[b, off : off + C, :], beta[:, :H])
                     T.copy(V[b, off : off + C, h, col : col + 32], v[:, :32])
                 with T.Stage(0):
                     T.copy(Q[b, off : off + C, h, :], q[0, :, :])
@@ -1608,7 +1618,7 @@ def chunked(
                     T.copy(gc, gram[0, :, :], sub_blockid=0)
                     T.copy(gc, gram[0, :, :], sub_blockid=1)
                 with T.Stage(2):
-                    solve(0, v, beta, h, gram, proj, delta, dt)
+                    solve(0, v, beta, 0 if dynamic else h, gram, proj, delta, dt)
                     # Concatenate the two residuals along the value axis.
                     T.dual_copy(dt[0:32, :], dl)
                     emit(0, gram, qproj, delta, y, end, last_end)
@@ -1677,9 +1687,10 @@ def _kernel(
                 has_dt_bias=has_dt_bias,
                 beta_is_logit=beta_is_logit,
             )
-        # Chunked reads complete 32-token windows, has 32 beta columns, and
-        # relies on G in [-5, 0] for its midpoint exponential centering.
-        if t >= 32 and b * h <= 32 and norm and (not use_gate or lb >= -5.0):
+        # Chunked reads complete 32-token windows, uses single-head beta UB
+        # in dynamic mode (no B*H<=32 cap), and relies on G in [-5, 0].
+        if t >= 32 and norm and (not use_gate or lb >= -5.0):
+            full_head_mode = (d == dv == 128) and (b * h > 16)
             return chunked(
                 None,
                 None,
@@ -1688,6 +1699,7 @@ def _kernel(
                 scale,
                 d,
                 dv,
+                full_head_mode=full_head_mode,
                 use_gate=use_gate,
                 lower_bound=lb,
                 has_a_log=has_a_log,
@@ -1744,14 +1756,14 @@ def precompile(
         dt_bias_flag = False
 
     device = torch.device(device)
-    # Representatives reach all possible branches. Identical cache keys
-    # collapse for models that always use the general vector kernel.
+    # Representatives reach all possible branches (incl. P=2 and P=1 full_head
+    # for D128). Identical cache keys collapse for other configurations.
     with torch.npu.device(device):
-        for t in (1, 2, 32):
+        for t, h_rep in ((1, 1), (2, 1), (32, 1), (32, 17)):
             _kernel(
                 1,
                 t,
-                1,
+                h_rep,
                 dk,
                 dv,
                 dtype,
