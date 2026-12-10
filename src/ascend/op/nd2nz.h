@@ -17,6 +17,9 @@ inline int64_t Nd2NzElementBytes(const PrimExpr &expr) {
     return 4;
   if (dtype && (dtype->value == "half" || dtype->value == "bfloat16_t"))
     return 2;
+  if (dtype && (dtype->value == "float8_e4m3_t" || dtype->value == "int8_t" ||
+                dtype->value == "uint8_t"))
+    return 1;
   TVM_FFI_THROW(ValueError)
       << "ND2NZ dtype must be half, bfloat16_t, or float, got " << expr;
   return 0;

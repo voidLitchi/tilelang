@@ -40,6 +40,8 @@ std::string Nd2NzDTypeName(DataType dtype) {
     return "half";
   if (dtype.is_float() && dtype.bits() == 32)
     return "float";
+  if (dtype.is_float8_e4m3fn() || dtype.is_float8_e4m3() || dtype.bits() == 8)
+    return "float8_e4m3_t";
   TVM_FFI_THROW(ValueError)
       << "Unsupported nd2nz dtype: " << dtype
       << ". The UB scatter supports only float16/bfloat16/float32; add a "
