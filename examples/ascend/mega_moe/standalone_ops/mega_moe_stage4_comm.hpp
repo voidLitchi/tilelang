@@ -5,7 +5,7 @@
 // Compile-time configuration macros (injected by tilelang_mega_moe_stage4.py):
 //   TL_S4_NUM_RANKS, TL_S4_NUM_EXPERTS, TL_S4_NUM_SHARED_EXPERTS,
 //   TL_S4_NUM_MAX_TOKENS, TL_S4_NUM_TOPK, TL_S4_HIDDEN, TL_S4_INTERMEDIATE,
-//   TL_S4_HAS_RMS_NORM
+//   TL_S4_HAS_RMS_NORM, TL_S4_LOW_LATENCY
 
 #include <cstdint>
 #include <type_traits>
@@ -55,15 +55,10 @@ inline constexpr uint32_t kNumAIVs = 2 * kNumAICores;
 inline constexpr uint32_t kNumLocalityDomains = 2;
 inline constexpr uint32_t kNumAICoresPerDomain = kNumAICores / kNumLocalityDomains;
 
-inline constexpr uint32_t L1SizeBytes = 512 * 1024;
-inline constexpr uint32_t L0ASizeBytes = 64 * 1024;
-inline constexpr uint32_t L0BSizeBytes = 64 * 1024;
-inline constexpr uint32_t L0CSizeBytes = 256 * 1024;
 inline constexpr uint32_t UBSizeBytes = 256 * 1024;
 inline constexpr uint32_t kDataBlockBytes = 32;
 inline constexpr uint32_t kDCacheLineBytes = 64;
 inline constexpr uint32_t kL2SectorBytes = 128;
-inline constexpr uint32_t kNumPipeEvents = 8;
 
 inline constexpr uint32_t FRAC_MN = 16;
 inline constexpr uint32_t MX_SF_DIVISOR = 64;
@@ -78,7 +73,6 @@ inline constexpr uint8_t kMetadataPrefixesReady = 1;
 inline constexpr uint8_t kMetadataComplete = 2;
 inline constexpr uint32_t kNumMaxRanks = 256;
 inline constexpr uint32_t kNumMaxExperts = 1024;
-inline constexpr uint32_t kNumMaxLocalExperts = 512;
 inline constexpr uint64_t kNumBufferAlignmentBytes = 512;
 inline constexpr uint32_t kNumDispatchThreads = 512;
 inline constexpr uint32_t kNumThreadsPerWarp = 32;
@@ -102,10 +96,6 @@ inline constexpr uint32_t kNumPushStagesMax = 32;
 inline constexpr uint32_t kNumPushStagesWithEarlyReduce = 3;
 inline constexpr uint32_t kNumReduceStages = 2;
 inline constexpr uint32_t kMaxReduceStages = 3;
-inline constexpr uint32_t kNumFP4Stages = 4;
-inline constexpr uint32_t kNumL1AStages = 3;
-inline constexpr uint32_t kNumL1BStages = 3;
-inline constexpr uint32_t kNumSFStages = 4;
 inline constexpr bool kLowLatency = (TL_S4_LOW_LATENCY != 0);
 
 enum ProgressStage : uint32_t {
@@ -1410,8 +1400,6 @@ __aicore__ inline int32_t aic_next_task(
         const uint32_t intermediate_hidden = is_shared ? kConfig.shared_intermediate_hidden : kConfig.intermediate_hidden;
         const uint32_t num_linear1_n_blocks = intermediate_hidden / (BLOCK_N / 2);
         const uint32_t num_n_blocks = is_linear1 ? num_linear1_n_blocks : kConfig.hidden / BLOCK_N;
-        const uint32_t num_k = is_linear1 ? kConfig.hidden : intermediate_hidden;
-        const uint32_t num_sf_pairs = num_k / MX_SF_DIVISOR;
         const uint32_t pool_block_idx = task_idx / num_n_blocks;
         const uint32_t n_block_idx = task_idx % num_n_blocks;
         const uint32_t layer_idx = is_linear1 ? 0 : 1;
@@ -1419,7 +1407,6 @@ __aicore__ inline int32_t aic_next_task(
                                            : st.expert_cursors[layer_idx].advance_to(buffer, pool_block_idx);
         const bool sf_reuse = is_shared ? (reuse_shared_weights != 0)
                                         : (pool_block_idx + 1 < st.expert_cursors[layer_idx].pool_block_end);
-        const uint32_t aligned_valid_m = aligned(valid_m, FRAC_MN);
         const uint32_t weight_block_idx = is_shared
             ? n_block_idx
             : st.expert_cursors[layer_idx].local_expert_idx * num_n_blocks + n_block_idx;
@@ -1434,19 +1421,16 @@ __aicore__ inline int32_t aic_next_task(
         out_meta[0] = is_shared ? 1 : 0;
         out_meta[1] = is_linear1 ? 1 : 0;
         out_meta[2] = static_cast<int32_t>(valid_m);
-        out_meta[3] = static_cast<int32_t>(aligned_valid_m);
-        out_meta[4] = static_cast<int32_t>(num_k);
-        out_meta[5] = static_cast<int32_t>(num_sf_pairs);
-        out_meta[6] = static_cast<int32_t>(pool_block_idx);
-        out_meta[7] = static_cast<int32_t>(n_block_idx);
-        out_meta[8] = static_cast<int32_t>(weight_block_idx);
-        out_meta[9] = sf_reuse ? 1 : 0;
-        out_meta[10] = static_cast<int32_t>(input_block_idx);
-        out_meta[11] = first_routed_handoff;
-        out_meta[12] = static_cast<int32_t>(num_shared_m_blocks);
-        out_meta[13] = static_cast<int32_t>(num_linear1_n_blocks);
-        out_meta[14] = static_cast<int32_t>(reuse_shared_weights);
-        out_meta[15] = static_cast<int32_t>(st.num_routed_m_blocks);
+        out_meta[3] = static_cast<int32_t>(pool_block_idx);
+        out_meta[4] = static_cast<int32_t>(n_block_idx);
+        out_meta[5] = static_cast<int32_t>(weight_block_idx);
+        out_meta[6] = sf_reuse ? 1 : 0;
+        out_meta[7] = static_cast<int32_t>(input_block_idx);
+        out_meta[8] = first_routed_handoff;
+        out_meta[9] = static_cast<int32_t>(num_shared_m_blocks);
+        out_meta[10] = static_cast<int32_t>(num_linear1_n_blocks);
+        out_meta[11] = static_cast<int32_t>(reuse_shared_weights);
+        out_meta[12] = static_cast<int32_t>(st.num_routed_m_blocks);
         return 1;
     }
 }
@@ -1567,7 +1551,8 @@ __aicore__ inline void aic_copy_sfa_col_stage(
         false);
 }
 
-__aicore__ inline void aic_load_l0a_m128_stage(
+template <uint32_t kMadK>
+__aicore__ inline void aic_load_l0a_stage(
     __ca__ fp8_e4_t* l0a_base,
     uint32_t s_l0a,
     __cbuf__ fp8_e4_t* l1a_base,
@@ -1575,13 +1560,17 @@ __aicore__ inline void aic_load_l0a_m128_stage(
     __cbuf__ uint16_t* l1_sfa_base,
     uint32_t s_sf,
     uint32_t m_fracs,
+    uint32_t km,
     uint32_t sf_in,
     int32_t wait_sf,
     uint32_t ev_sf) {
+    static_assert(kMadK == 128 || kMadK == 256, "Unsupported MAD_K");
+    constexpr uint32_t kKFracs = kMadK / 32;
+    constexpr uint32_t kSFPairs = kMadK / MX_SF_DIVISOR;
     __ca__ fp8_e4_t* l0a = l0a_base + static_cast<uint64_t>(s_l0a) * 32768;
     __cbuf__ fp8_e4_t* l1a = l1a_base + static_cast<uint64_t>(s_l1) * (BLOCK_M * BLOCK_K);
     __cbuf__ uint16_t* l1_sfa = l1_sfa_base + static_cast<uint64_t>(s_sf) * (BLOCK_M * 32);
-    asc_copy_l12l0a(l0a, l1a, 0, 0, m_fracs, 8, 16, m_fracs);
+    asc_copy_l12l0a(l0a, l1a, 0, km / 32, m_fracs, kKFracs, 16, m_fracs);
     if (wait_sf) {
         asc_sync_wait(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(ev_sf));
     }
@@ -1591,12 +1580,13 @@ __aicore__ inline void aic_load_l0a_m128_stage(
         0,
         sf_in,
         m_fracs,
-        4,
+        kSFPairs,
         32,
-        4);
+        kSFPairs);
 }
 
-__aicore__ inline void aic_load_l0b_and_mad_m128_stage(
+template <uint32_t kMadK>
+__aicore__ inline void aic_load_l0b_and_mad_stage(
     __cc__ float* l0c,
     __ca__ fp8_e4_t* l0a_base,
     uint32_t s_l0a,
@@ -1607,24 +1597,28 @@ __aicore__ inline void aic_load_l0b_and_mad_m128_stage(
     __cbuf__ uint16_t* l1_sfb_base,
     uint32_t s_sf,
     uint32_t n0,
+    uint32_t km,
     uint32_t sf_in,
     uint32_t am,
     uint32_t unit_flag,
     int32_t clear_accum) {
+    static_assert(kMadK == 128 || kMadK == 256, "Unsupported MAD_K");
+    constexpr uint32_t kKFracs = kMadK / 32;
+    constexpr uint32_t kSFPairs = kMadK / MX_SF_DIVISOR;
     __ca__ fp8_e4_t* l0a = l0a_base + static_cast<uint64_t>(s_l0a) * 32768;
     __cb__ fp8_e4_t* l0b = l0b_base + static_cast<uint64_t>(s_l0b) * 32768;
     __cbuf__ fp8_e4_t* l1b = l1b_base + static_cast<uint64_t>(s_l1) * (BLOCK_N * BLOCK_K);
     __cbuf__ uint16_t* l1_sfb = l1_sfb_base + static_cast<uint64_t>(s_sf) * (BLOCK_N * 32);
-    asc_copy_l12l0b(l0b, l1b, n0 / 16, 0, 8, 8, 16, 8);
+    asc_copy_l12l0b(l0b, l1b, n0 / 16, km / 32, 8, kKFracs, 16, 8);
     asc_copy_l12l0b_mx(
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(l0b)) / 16,
         reinterpret_cast<__cbuf__ fp8_e8m0_t*>(l1_sfb),
         n0 / 16,
         sf_in,
         8,
-        4,
+        kSFPairs,
         32,
-        4);
+        kSFPairs);
     asc_sync_notify(PIPE_MTE1, PIPE_M, static_cast<event_t>(s_l0b));
     asc_sync_wait(PIPE_MTE1, PIPE_M, static_cast<event_t>(s_l0b));
     asc_mmad_mx(
@@ -1632,24 +1626,13 @@ __aicore__ inline void aic_load_l0b_and_mad_m128_stage(
         l0a,
         l0b,
         am,
-        256,
+        kMadK,
         128,
         static_cast<asc_unit_flag_mode>(unit_flag),
         true,
         false,
         clear_accum != 0);
     asc_sync_notify(PIPE_M, PIPE_MTE1, static_cast<event_t>(s_l0b));
-}
-
-__aicore__ inline void aic_mmad_m128_k256(
-    __cc__ float* l0c,
-    __ca__ fp8_e4_t* l0a,
-    __cb__ fp8_e4_t* l0b,
-    uint32_t m_elems,
-    int32_t uf,
-    int32_t clear_accum) {
-    // asc_mmad_mx arg order: (l0c, l0a, l0b, M, K=256, N=128, unit_flag, ...)
-    asc_mmad_mx(l0c, l0a, l0b, m_elems, 256, 128, static_cast<asc_unit_flag_mode>(uf), true, false, clear_accum != 0);
 }
 
 __aicore__ inline void aic_wait_input(
@@ -1829,14 +1812,15 @@ __aicore__ inline int32_t aiv0_next_task(
     return 1;
 }
 
-__aicore__ inline void aiv0_load_fp4(
-    __ubuf__ uint8_t* ub_fp4_slot,
+__aicore__ inline void aiv0_load_fp4_stage(
+    uint32_t fp4_stage_idx,
     __gm__ const int8_t* w_base,
     uint32_t weight_block_idx,
     uint32_t k_idx,
     uint32_t valid_k,
     uint32_t num_k,
     int32_t l2_hint) {
+    auto* ub_fp4_slot = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(fp4_stage_idx) * 32768u);
     const auto weight_data = reinterpret_cast<__gm__ const uint8_t*>(w_base) +
                              static_cast<uint64_t>(weight_block_idx) * BLOCK_N * (num_k / 2) +
                              static_cast<uint64_t>(k_idx) * BLOCK_N / 2;
@@ -1847,18 +1831,6 @@ __aicore__ inline void aiv0_load_fp4(
         valid_k * BLOCK_N / 2,
         valid_k * BLOCK_N / 2,
         static_cast<asc_load_l2_cache_mode>(l2_hint));
-}
-
-__aicore__ inline void aiv0_load_fp4_stage(
-    uint32_t fp4_stage_idx,
-    __gm__ const int8_t* w_base,
-    uint32_t weight_block_idx,
-    uint32_t k_idx,
-    uint32_t valid_k,
-    uint32_t num_k,
-    int32_t l2_hint) {
-    auto* ub_fp4_slot = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(fp4_stage_idx) * 32768u);
-    aiv0_load_fp4(ub_fp4_slot, w_base, weight_block_idx, k_idx, valid_k, num_k, l2_hint);
 }
 
 __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled_64k(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
@@ -1896,10 +1868,6 @@ __aicore__ inline void aiv0_copy_nz_to_l1b_stage(__cbuf__ fp8_e4_t* l1b_base, ui
     __cbuf__ uint8_t* l1b = reinterpret_cast<__cbuf__ uint8_t*>(l1b_base) + static_cast<uint64_t>(s_l1b) * (BLOCK_N * BLOCK_K);
     auto* ub_nz = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(131072u) + static_cast<uintptr_t>(nz_stage_idx) * 65536u);
     asc_copy_ub2l1(l1b, ub_nz, BLOCK_K / 32, BLOCK_N, 0, 0);
-}
-
-__aicore__ inline void aiv0_copy_nz_to_l1b(__cbuf__ fp8_e4_t* l1b_slot, __ubuf__ uint8_t* ub_nz) {
-    asc_copy_ub2l1(reinterpret_cast<__cbuf__ uint8_t*>(l1b_slot), ub_nz, BLOCK_K / 32, BLOCK_N, 0, 0);
 }
 
 __aicore__ inline void aiv0_early_reduce(
