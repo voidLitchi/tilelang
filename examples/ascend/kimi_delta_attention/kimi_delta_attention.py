@@ -1,6 +1,7 @@
 """CANN Bench KimiDeltaAttention. FP32 state with vector and mixed Cube/Vector paths."""
 
 from functools import lru_cache
+import os
 
 import torch
 
@@ -8,6 +9,31 @@ import tilelang
 import tilelang.ascend.language as T
 from tilelang.ascend.language import simd as S
 from tilelang.layout import make_ascend_compact_nz_layout
+
+try:
+    from .kda_wy_twostage import run_wy_twostage, wy_stage1, wy_stage2
+except ImportError:
+    from kda_wy_twostage import run_wy_twostage, wy_stage1, wy_stage2
+
+try:
+    from .kda_wy_single import wy_ring
+except ImportError:
+    from kda_wy_single import wy_ring
+
+try:
+    from .kda_wy_c32 import wy_c32
+except ImportError:
+    from kda_wy_c32 import wy_c32
+
+try:
+    from .kda_wy_c32_lb import precompile_wy_c32_lb, run_wy_c32_lb
+except ImportError:
+    from kda_wy_c32_lb import precompile_wy_c32_lb, run_wy_c32_lb
+
+try:
+    from .kda_wy_c32_fast import wy_c32_fast
+except ImportError:
+    from kda_wy_c32_fast import wy_c32_fast
 
 
 @T.macro
@@ -1687,9 +1713,84 @@ def _kernel(
                 has_dt_bias=has_dt_bias,
                 beta_is_logit=beta_is_logit,
             )
-        # Chunked reads complete 32-token windows, uses single-head beta UB
-        # in dynamic mode (no B*H<=32 cap), and relies on G in [-5, 0].
+        # Prefill: use mega-segmented two-stage WY (C=64, 64-AIV parallel Stage 1 +
+        # Cube-MTE2-prefetched Stage 2) by default for D=V=128 BF16 when T >= 32;
+        # set KDA_WY_MODE=single to select zero-workspace single-kernel wy_ring.
         if t >= 32 and norm and (not use_gate or lb >= -5.0):
+            if d == dv == 128 and dtype == "bfloat16":
+                full_head_mode = b * h > 16
+                wy_mode = os.environ.get("KDA_WY_MODE", "twostage")
+                if wy_mode == "single":
+                    return wy_ring(
+                        dtype,
+                        scale,
+                        d,
+                        dv,
+                        full_head_mode=full_head_mode,
+                        use_gate=use_gate,
+                        lower_bound=lb,
+                        has_a_log=has_a_log,
+                        has_dt_bias=has_dt_bias,
+                        beta_is_logit=beta_is_logit,
+                    )
+                if wy_mode == "c32":
+                    return wy_c32(
+                        dtype,
+                        scale,
+                        d,
+                        dv,
+                        full_head_mode=full_head_mode,
+                        use_gate=use_gate,
+                        lower_bound=lb,
+                        has_a_log=has_a_log,
+                        has_dt_bias=has_dt_bias,
+                        beta_is_logit=beta_is_logit,
+                    )
+                if wy_mode == "c32_fast":
+                    merge_bf16 = os.environ.get("KDA_C32_FAST_MERGE", "fp32").lower() == "bf16"
+                    batch_l2 = os.environ.get("KDA_C32_FAST_BATCH_L2", "1") != "0"
+                    use_hf32 = os.environ.get("KDA_C32_FAST_HF32", "1") != "0"
+                    return wy_c32_fast(
+                        dtype,
+                        scale,
+                        d,
+                        dv,
+                        full_head_mode=full_head_mode,
+                        use_gate=use_gate,
+                        lower_bound=lb,
+                        has_a_log=has_a_log,
+                        has_dt_bias=has_dt_bias,
+                        beta_is_logit=beta_is_logit,
+                        merge_bf16=merge_bf16,
+                        batch_l2=batch_l2,
+                        use_hf32=use_hf32,
+                    )
+                if wy_mode == "c32_lb":
+                    precompile_wy_c32_lb(
+                        d,
+                        dv,
+                        dtype,
+                        scale,
+                        use_gate=use_gate,
+                        lower_bound=lb,
+                        has_a_log=has_a_log,
+                        has_dt_bias=has_dt_bias,
+                        beta_is_logit=beta_is_logit,
+                    )
+                    return ("wy_c32_lb", scale, use_gate, lb, has_a_log, has_dt_bias, beta_is_logit)
+                wy_stage1(
+                    dtype,
+                    scale,
+                    d,
+                    dv,
+                    use_gate=use_gate,
+                    lower_bound=lb,
+                    has_a_log=has_a_log,
+                    has_dt_bias=has_dt_bias,
+                    beta_is_logit=beta_is_logit,
+                )
+                wy_stage2(dtype, d, dv, full_head_mode=full_head_mode)
+                return ("wy_twostage", scale, use_gate, lb, has_a_log, has_dt_bias, beta_is_logit)
             full_head_mode = (d == dv == 128) and (b * h > 16)
             return chunked(
                 None,
@@ -1851,6 +1952,42 @@ def kimi_delta_attention(
         has_dt_bias=has_dt_bias,
         beta_is_logit=beta_logit,
     )
+    if isinstance(kernel, tuple) and kernel[0] == "wy_twostage":
+        _, sc, ug, lb_v, hal, hdb, bl = kernel
+        return run_wy_twostage(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            a_log_t,
+            dt_bias_t,
+            scale=sc,
+            use_gate=ug,
+            lower_bound=lb_v,
+            has_a_log=hal,
+            has_dt_bias=hdb,
+            beta_is_logit=bl,
+        )
+    if isinstance(kernel, tuple) and kernel[0] == "wy_c32_lb":
+        _, sc, ug, lb_v, hal, hdb, bl = kernel
+        return run_wy_c32_lb(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            a_log_t,
+            dt_bias_t,
+            scale=sc,
+            use_gate=ug,
+            lower_bound=lb_v,
+            has_a_log=hal,
+            has_dt_bias=hdb,
+            beta_is_logit=bl,
+        )
     return kernel(q, k, v, g, beta, initial_state, a_log_t, dt_bias_t)
 
 
