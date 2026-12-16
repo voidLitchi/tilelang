@@ -1,0 +1,91 @@
+# 8 機 64 卡（EP64）Mega-MoE 實測極簡指南
+
+本指南用於在**已能拉起多機 SGLang 整網的昇騰 950 Docker 容器**內，用最少步驟完成 TileLang Stage 4 Mega-MoE 的 **8 機 64 卡精度、性能對比（vs DeepGEMM-Ascend）及 5 階段硬體 cycle 拆解**。
+
+---
+
+## 第 1 步：拉取最新代碼
+
+在 8 台機器的共享目錄（或各自容器內）切換到 `feat/mega-moe` 分支並拉取最新代碼：
+
+```bash
+git fetch origin
+git checkout feat/mega-moe
+git pull origin feat/mega-moe
+```
+
+> 若容器內尚未安裝/編譯過帶 `ND2NZ FP8` patch 的 `tilelang`，可先執行第 2 步的 `--check` 自動檢測；若提示缺少 `tilelang`，在 repo 根目錄編譯一次即可（詳見下方「常見問題」）。
+
+---
+
+## 第 2 步：單機 10 秒環境自檢（不佔 NPU）
+
+在 **Node 0 的 SGLang 容器內** 執行：
+
+```bash
+bash examples/ascend/mega_moe/run_ep64_node.sh --check
+```
+
+看到 `=== PREFLIGHT PASSED: Ready for 8-node EP64 benchmark! ===` 即可進入第 3 步。
+（腳本會自動檢測 CANN 路徑、`bisheng`、GCC 11/13 頭文件相容性、`torch_npu`、`deep_gemm`、`tilelang` 並自動編譯 `tl_urma_channels.so`。）
+
+---
+
+## 第 3 步：啟動 8 機 64 卡測試（任選其一，全程約 4~5 分鐘）
+
+### 方式 A（推薦：節點間有免密 SSH，Node 0 一條指令拉起全部 8 台）
+
+在 Node 0 宿主機執行（替換 8 台 IP、容器名、容器內倉庫路徑）：
+
+```bash
+bash examples/ascend/mega_moe/launch_ep64_cluster.sh \
+  --hosts "ip0,ip1,ip2,ip3,ip4,ip5,ip6,ip7" \
+  --container <你的sglang容器名> \
+  --repo <容器內tilelang倉庫路徑>
+```
+
+> 可先加 `--check-only` 一次驗證全部 8 台容器都就緒。
+
+### 方式 B（無免密 SSH：在 8 台容器內各執行 1 行）
+
+在 8 台 SGLang 容器中，進入 `tilelang` 倉庫根目錄，分別執行（**只需把 `NODE_RANK` 改成 `0` ~ `7`**，`MASTER_ADDR` 均填 Node 0 的通信 IP）：
+
+```bash
+# Node 0:
+NODE_RANK=0 MASTER_ADDR=<Node0_IP> bash examples/ascend/mega_moe/run_ep64_node.sh
+
+# Node 1..7:
+NODE_RANK=1 MASTER_ADDR=<Node0_IP> bash examples/ascend/mega_moe/run_ep64_node.sh
+# ...
+NODE_RANK=7 MASTER_ADDR=<Node0_IP> bash examples/ascend/mega_moe/run_ep64_node.sh
+```
+
+---
+
+## 第 4 步：回收結果文件
+
+測試結束後，**只需將 Node 0 容器內產出的以下 2 個文件帶回即可**（預設位於 `examples/ascend/mega_moe/ep64_out/`）：
+
+1. **`ep64_results.json`**：完整 64 卡 JSON 數據，包含：
+   - **主規格 `T=96 (B=16, s=6), E=576 (E_local=9)`**：`TL URMA+Sentinel` / `TL MTE+Sentinel` / `TL MTE NoSentinel` vs `AscendC DeepGEMM`（bit-exact `neq`、4 次確定性、FP32 參考精度、64 卡 max/mean/min 時延與 `aic_mad`）
+   - **GLM / SGLang 模式**：`GLM soft_clamp=True`、`SGLang post_scale=2.5 + soft_clamp`（全有效路由 + 含 `-1` masked 路由）
+   - **負載不均與泛化規格**：`T=96 skew (Zipf p=1.1)` 及 `T=4, 16, 24, 192`
+   - **單機代理建模校準數據**：真實 64 卡 5 階段硬體 cycle 拆解（`T_meta` / `T_first_wave_wait` / `T_compute_main` / `T_aiv0_weights` / `T_tail_comm` / `T_final_reduce` / `T_cleanup`）
+2. **`ep64_summary.md`**：自動生成的 Markdown 總結表（可順帶附上 `ep64_node0.log`）。
+
+---
+
+## 常見問題（SGLang 跨機容器適配）
+
+1. **容器內還沒有編譯 `tilelang`（`--check` 提示 `import tilelang` 失敗）**：
+   - 若能復用別處已編譯好的 `tilelang/build`（同架構 arm64 + Python 版本），直接把 `build/` 目錄拷到本倉庫根目錄即可；
+   - 或在容器內倉庫根目錄編譯一次：
+     ```bash
+     mkdir -p build && cd build && cmake .. -DUSE_ASCEND=ON && make -j$(nproc)
+     ```
+2. **多網卡環境 HCCL 建鏈卡住或超時**：
+   - 直接沿用你拉起多機 SGLang 時的網卡環境變數（例如 `HCCL_SOCKET_IFNAME`、`GLOO_SOCKET_IFNAME`、`HCCL_IF_IP`），本腳本不會覆蓋任何已設定的 HCCL 變數。
+3. **只想跑快一點（跳過 `T=192` 或跳過 AscendC 對比）**：
+   - 傳入 `EXTRA_ARGS="--no-t192"`（或 `--skip-ascendc`）即可。
+4. **若希望先離線編譯好 9 個 kernel 再佔卡跑（減少 8 機同步等待 ~60 秒）**：
+   - 在各節點先執行 `bash examples/ascend/mega_moe/run_ep64_node.sh --precompile`，再執行第 3 步。

@@ -1,0 +1,825 @@
+"""Real 8-Node (64-Card EP64) Accuracy, Performance, and Proxy-Model Calibration Suite
+for TileLang Stage 4 Mega-MoE (URMA + Dual-Bank Sentinel + GLM soft_clamp + SGLang).
+
+Run across 8 nodes x 8 NPUs (64 ranks total):
+  NODE_RANK=0..7 MASTER_ADDR=172.27.9.101 MASTER_PORT=29861 WORLD_SIZE=8 \
+  TASK_QUEUE_ENABLE=0 CPLUS_INCLUDE_PATH=/usr/include/c++/11:/usr/include/aarch64-linux-gnu/c++/11 \
+  python3 -u bench_ep64_stage4.py --output-json /home/z00957040/mega_moe_ws/bench/ep64_b09_results.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from types import SimpleNamespace
+
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+import torch_npu  # noqa: F401
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+import deep_gemm
+
+try:
+    from deep_gemm.testing import bench_msprof as _dg_bench_msprof
+    from deep_gemm.testing.envs import init_dist as _dg_init_dist, init_seed as _dg_init_seed
+    _HAS_DG_TESTING = True
+except ImportError:
+    _dg_bench_msprof = None
+    _dg_init_dist = None
+    _dg_init_seed = None
+    _HAS_DG_TESTING = False
+
+
+def init_seed(seed: int = 42):
+    if _dg_init_seed is not None:
+        return _dg_init_seed(seed)
+    torch.manual_seed(seed)
+    torch.npu.manual_seed_all(seed)
+
+
+def init_dist(local_rank: int, local_world_size: int, seed: int = 42):
+    if _dg_init_dist is not None:
+        return _dg_init_dist(local_rank, local_world_size, seed=seed)
+    node_rank = int(os.environ.get("RANK", os.environ.get("NODE_RANK", "0")))
+    num_nodes = int(os.environ.get("WORLD_SIZE", os.environ.get("NNODES", "1")))
+    global_rank = node_rank * local_world_size + local_rank
+    world_size = num_nodes * local_world_size
+    dist.init_process_group(backend="hccl", rank=global_rank, world_size=world_size)
+    torch.set_default_dtype(torch.bfloat16)
+    torch.set_default_device("npu")
+    torch.npu.set_device(local_rank)
+    init_seed(seed)
+    return global_rank, world_size, dist.distributed_c10d._get_default_group()
+
+
+def bench_kernel_timing(fn, *, kernel_names: str, num_warmups: int, num_tests: int, group):
+    if _dg_bench_msprof is not None:
+        return _dg_bench_msprof(
+            fn,
+            kernel_names=kernel_names,
+            num_warmups=num_warmups,
+            num_tests=num_tests,
+            barrier_comm_profiling=True,
+            backend="fast",
+        )
+    # Fallback when production SGLang container ships deep_gemm without deep_gemm.testing
+    for _ in range(max(num_warmups, 1)):
+        fn()
+    torch.npu.synchronize()
+    dist.barrier(group)
+    samples_us = []
+    for _ in range(max(num_tests, 1)):
+        s_ev = torch.npu.Event(enable_timing=True)
+        e_ev = torch.npu.Event(enable_timing=True)
+        dist.barrier(group)
+        s_ev.record()
+        fn()
+        e_ev.record()
+        torch.npu.synchronize()
+        samples_us.append(float(s_ev.elapsed_time(e_ev)) * 1000.0)
+    samples_us.sort()
+    dur_us = samples_us[len(samples_us) // 2]
+    return SimpleNamespace(
+        dur_us=dur_us,
+        aic_mad=0.0,
+        aic_mte2=0.0,
+        aic_mte1=0.0,
+        aic_fixpipe=0.0,
+        aiv_vec=0.0,
+        aiv_mte2=0.0,
+        aiv_mte3=0.0,
+        aic_total_cycles=0,
+        aiv_total_cycles=0,
+    )
+
+from tilelang_mega_moe_stage4 import (
+    Stage4WorkspaceLayout,
+    UrmaChannelManager,
+    build_mega_moe_stage4,
+    ensure_urma_lib,
+    transform_weights_stage4,
+)
+from stage4_ep64_proxy_bench import make_npu_fp4, make_npu_fp8
+from test_stage4_glm_sglang_parity import verify_sampled_reference
+
+
+def make_ep64_topk(
+    T: int,
+    K: int,
+    E: int,
+    rank: int,
+    mode: str = "uniform",
+    seed_offset: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Generate realistic 64-rank EP64 top-k routing (unique experts per token)."""
+    gen = torch.Generator(device="cpu").manual_seed(50000 + seed_offset * 1000 + rank * 17)
+    if mode == "uniform":
+        probs = torch.full((E,), 1.0 / E, dtype=torch.float64, device="cpu")
+    elif mode == "skew":
+        # Zipf p=1.1 matching single-node proxy P2_ep64_skew_worst8
+        ranks = torch.arange(1, E + 1, dtype=torch.float64, device="cpu")
+        probs = 1.0 / torch.pow(ranks, 1.1)
+        probs = probs / probs.sum()
+    else:
+        raise ValueError(f"Unknown routing mode: {mode}")
+    idx_rows = [torch.multinomial(probs, K, replacement=False, generator=gen) for _ in range(T)]
+    topk_idx = torch.stack(idx_rows, dim=0).to(dtype=torch.int64, device="npu").contiguous()
+    w = torch.rand((T, K), generator=gen, dtype=torch.float32, device="cpu") + 0.1
+    topk_w = (w / w.sum(dim=-1, keepdim=True)).to(device="npu", dtype=torch.float32).contiguous()
+    return topk_idx, topk_w
+
+
+def gather_stats(val: float, group, num_ranks: int) -> tuple[float, float, float]:
+    t = torch.tensor([val], dtype=torch.float64, device="npu")
+    g = [torch.empty_like(t) for _ in range(num_ranks)]
+    dist.all_gather(g, t, group=group)
+    arr = torch.stack(g).view(-1).cpu()
+    return float(arr.max().item()), float(arr.mean().item()), float(arr.min().item())
+
+
+def sum_all(val: float, group) -> float:
+    t = torch.tensor([val], dtype=torch.float64, device="npu")
+    dist.all_reduce(t, op=dist.ReduceOp.SUM, group=group)
+    return float(t.item())
+
+
+def decode_trace_stages(trace_u64: torch.Tensor, freq_mhz: float) -> dict[str, float]:
+    """Parse 32-core x 16-slot system cycle timestamps into 7 stage durations (us).
+
+    Slot map (mega_moe_stage4_comm.hpp):
+      0: aiv0_init start       1: aiv0 metadata done       2: aiv0 final_reduce start   3: aiv0 final_reduce end
+      4: aic first task start  5: aic first routed wait    6: aic first routed wake     7: aic all tasks done
+      8: aic cleanup done      9: aiv1_init done          10: aiv1 first pull block    11: aiv1 final_reduce start
+     12: aiv1 push retired    13: aiv1 final_reduce end
+    """
+    tr = trace_u64.cpu().to(torch.int64)
+    # Use core-level extrema across all 32 AI cores
+    t0 = tr[:, 0]
+    t0_valid = t0[t0 > 0]
+    if t0_valid.numel() == 0:
+        return {}
+    base = int(t0_valid.min().item())
+
+    def rel_max(slot: int) -> int:
+        v = tr[:, slot]
+        v = v[v > 0]
+        return int(v.max().item() - base) if v.numel() > 0 else 0
+
+    def rel_min(slot: int) -> int:
+        v = tr[:, slot]
+        v = v[v > 0]
+        return int(v.min().item() - base) if v.numel() > 0 else 0
+
+    def rel_diff_max(s_end: int, s_start: int) -> int:
+        a, b = tr[:, s_end], tr[:, s_start]
+        m = (a > 0) & (b > 0) & (a >= b)
+        return int((a[m] - b[m]).max().item()) if m.any() else 0
+
+    t_meta = rel_max(1)
+    t_first_wave = rel_diff_max(6, 5)
+    t_aic_done = rel_max(7)
+    t_aiv0_end_w = rel_max(2)
+    t_aiv1_push_sub = rel_max(11)
+    t_push_done = rel_max(12)
+    t_push_ref = t_push_done if t_push_done > 0 else t_aiv1_push_sub
+    t_reduce_end = max(rel_max(3), rel_max(13))
+    t_cleanup_end = rel_max(8)
+
+    scale = 1.0 / freq_mhz  # cycles -> us
+    return {
+        "T_meta_us": round(t_meta * scale, 3),
+        "T_first_wave_wait_us": round(t_first_wave * scale, 3),
+        "T_compute_main_us": round(max(t_aic_done - t_meta, 0) * scale, 3),
+        "T_aiv0_weights_us": round(max(t_aiv0_end_w - t_meta, 0) * scale, 3),
+        "T_aiv1_push_sub_us": round(max(t_aiv1_push_sub - t_aic_done, 0) * scale, 3),
+        "T_tail_comm_us": round(max(t_push_ref - t_aic_done, 0) * scale, 3),
+        "T_final_reduce_us": round(max(t_reduce_end - max(t_aic_done, t_push_ref), 0) * scale, 3),
+        "T_cleanup_us": round(max(t_cleanup_end - t_reduce_end, 0) * scale, 3),
+        "T_total_cyc_us": round(t_cleanup_end * scale, 3),
+    }
+
+
+def worker(local_rank: int, args):
+    torch.npu.set_device(local_rank)
+    if args.init_file:
+        ws = args.num_nodes * args.local_world_size
+        rk = args.node_rank * args.local_world_size + local_rank
+        store = dist.FileStore(args.init_file, ws)
+        dist.init_process_group(backend="hccl", store=store, world_size=ws, rank=rk)
+        torch.set_default_dtype(torch.bfloat16)
+        torch.set_default_device("npu")
+        torch.npu.set_device(local_rank)
+        init_seed(42)
+        rank, num_ranks, group = dist.get_rank(), dist.get_world_size(), dist.distributed_c10d._get_default_group()
+    else:
+        os.environ["RANK"] = str(args.node_rank)
+        os.environ["WORLD_SIZE"] = str(args.num_nodes)
+        os.environ["MASTER_ADDR"] = args.master_addr
+        os.environ["MASTER_PORT"] = str(args.master_port)
+        rank, num_ranks, group = init_dist(local_rank, args.local_world_size, seed=42)
+    # Warm up ProcessGroupHCCL before SymmBuffer / URMA
+    _w = torch.ones(4, dtype=torch.float32, device=f"npu:{local_rank}")
+    dist.all_reduce(_w, group=group)
+    torch.npu.synchronize()
+
+    H, I, K, SH = 7168, 3072, 8, 1
+    E = 576
+    e_loc = E // num_ranks
+    assert E % num_ranks == 0, f"E={E} not divisible by num_ranks={num_ranks}"
+    CLAMP = float(torch.tensor(7.0, dtype=torch.bfloat16).item())
+    EPS = 1e-6
+    POST_SCALE = 2.5
+
+    if rank == 0:
+        print(
+            f"[EP64] Initialized world_size={num_ranks} (nodes={args.num_nodes}x{args.local_world_size}), "
+            f"E={E} (E_local={e_loc}), H={H}, I={I}, K={K}, SH={SH}",
+            flush=True,
+        )
+
+    # Ensure pre-compiled URMA library is loaded before any CPLUS_INCLUDE_PATH manipulation
+    ensure_urma_lib()
+
+    # Prepare weights (exact realistic FP4 routed + FP8 shared)
+    w1_raw = make_npu_fp4((e_loc, 2 * I, H), 30000 + rank)
+    w2_raw = make_npu_fp4((e_loc, H, I), 31000 + rank)
+    w1_t, w2_t = transform_weights_stage4(w1_raw, w2_raw)
+    w1_t = (
+        w1_t[0].reshape(-1, w1_t[0].shape[-2], w1_t[0].shape[-1]).contiguous(),
+        w1_t[1].reshape(-1, w1_t[1].shape[-2], w1_t[1].shape[-1]).contiguous(),
+    )
+    w2_t = (
+        w2_t[0].reshape(-1, w2_t[0].shape[-2], w2_t[0].shape[-1]).contiguous(),
+        w2_t[1].reshape(-1, w2_t[1].shape[-2], w2_t[1].shape[-1]).contiguous(),
+    )
+    sh1_raw = make_npu_fp8((2 * SH * I, H), 34000)
+    sh2_raw = make_npu_fp8((H, SH * I), 35000)
+    sh1_t, sh2_t = transform_weights_stage4(sh1_raw, sh2_raw)
+    w1_ac = w2_ac = sh1_ac = sh2_ac = None
+    run_ascendc = (not args.skip_ascendc) and hasattr(deep_gemm, "fp8_fp4_mega_moe") and hasattr(deep_gemm, "transform_weights_for_mega_moe")
+    if run_ascendc:
+        w1_ac, w2_ac = deep_gemm.transform_weights_for_mega_moe(w1_raw, w2_raw)
+        sh1_ac, sh2_ac = deep_gemm.transform_weights_for_mega_moe(sh1_raw, sh2_raw)
+    rms_w = (
+        torch.randn((H,), dtype=torch.bfloat16, device="npu", generator=torch.Generator(device="npu").manual_seed(36000))
+        * 0.25
+        + 1.0
+    ).contiguous()
+
+    # Compute workspace sizes for cap=96 (+trace) and cap=192
+    lay96 = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I)
+    lay192 = Stage4WorkspaceLayout(num_ranks, E, SH, 192, K, H, I)
+    trace_off96 = lay96.num_aligned_bytes
+    max_cap = 192 if args.include_t192 else 96
+    ac_bytes_max = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
+        num_ranks, E, max_cap, K, H, I, "fp8xfp4", "swiglu", SH
+    )[0]
+    tl_bytes_max = (lay192.num_aligned_bytes if args.include_t192 else lay96.num_aligned_bytes) + 4096
+    req_bytes = max(ac_bytes_max, tl_bytes_max)
+
+    # Compile all TileLang kernels on local_rank == 0 of each node in parallel (local RAM tmpfs cache!)
+    specs = [
+        ("urma_sent_96",   dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       trace_offset_bytes=0)),
+        ("mte_sent_96",    dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       trace_offset_bytes=0)),
+        ("mte_nosent_96",  dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None,       trace_offset_bytes=0)),
+        ("urma_sc_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=None,       trace_offset_bytes=0)),
+        ("urma_sglang_96", dict(cap=96,  has_rms_norm=False, low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=POST_SCALE, trace_offset_bytes=0)),
+        ("tr_urma_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       trace_offset_bytes=trace_off96)),
+        ("tr_mte_sent_96", dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       trace_offset_bytes=trace_off96)),
+        ("tr_mte_nos_96",  dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None,       trace_offset_bytes=trace_off96)),
+    ]
+    if args.include_t192:
+        specs.append(
+            ("urma_sent_192", dict(cap=192, has_rms_norm=True, low_latency=True, combine_urma=True, use_sentinel_combine=True, soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0))
+        )
+
+    kernels = {}
+    t_c0 = time.time()
+    if local_rank == 0:
+        for name, kw in specs:
+            cap_v = kw["cap"]
+            bkw = {k: v for k, v in kw.items() if k != "cap"}
+            kernels[name] = build_mega_moe_stage4(
+                num_ranks=num_ranks, num_experts=E, num_shared_experts=SH,
+                num_max_tokens_per_rank=cap_v, num_topk=K, hidden=H, intermediate_hidden=I,
+                **bkw,
+            )
+    dist.barrier(group)
+    if local_rank != 0:
+        for name, kw in specs:
+            cap_v = kw["cap"]
+            bkw = {k: v for k, v in kw.items() if k != "cap"}
+            kernels[name] = build_mega_moe_stage4(
+                num_ranks=num_ranks, num_experts=E, num_shared_experts=SH,
+                num_max_tokens_per_rank=cap_v, num_topk=K, hidden=H, intermediate_hidden=I,
+                **bkw,
+            )
+    dist.barrier(group)
+    if rank == 0:
+        print(f"[EP64] Compiled/loaded {len(specs)} TileLang variants across 8 nodes in {time.time() - t_c0:.2f}s", flush=True)
+
+    # Allocate ONE shared SymmBuffer base and ONE 2-lane UrmaChannelManager for the entire run
+    comm_name = group._get_backend(torch.device("npu")).get_hccl_comm_name(rank)
+    raw_handle = deep_gemm._C.SymmBuffer(rank, num_ranks, comm_name, req_bytes)
+    torch.npu.synchronize()
+    dist.barrier(group)
+    sb_base = SimpleNamespace(group=group, handle=raw_handle, buffer=raw_handle.buffer)
+    # Create the largest-capacity SymmBuffer view FIRST so C++ SymmBuffer latches max progress_blocks!
+    sb192 = deep_gemm.SymmBuffer(group, E, 192, K, H, I, num_shared_experts=SH, base=sb_base) if args.include_t192 else None
+    sb96 = deep_gemm.SymmBuffer(group, E, 96, K, H, I, num_shared_experts=SH, base=sb_base)
+
+    buf_u8 = raw_handle.buffer.view(torch.uint8)
+    peer_offsets = torch.tensor(
+        [p - raw_handle.buffer_ptrs[rank] for p in raw_handle.buffer_ptrs], dtype=torch.int64, device="npu"
+    )
+    rank_hosts = [r // args.local_world_size for r in range(num_ranks)]
+    urma_mgr = UrmaChannelManager(
+        hccl_group_name=comm_name,
+        buf_u8=buf_u8,
+        rank_idx=rank,
+        num_ranks=num_ranks,
+        rank_hosts=rank_hosts,
+        buffer_name="tl_ep64_stage4_bench",
+    )
+    torch.npu.synchronize()
+    dist.barrier(group)
+    if rank == 0:
+        print(
+            f"[EP64] SymmBuffer ({req_bytes:,} B) + 2-lane UrmaChannelManager ready (ws96={lay96.num_aligned_bytes:,} B)",
+            flush=True,
+        )
+
+    results: dict = {
+        "meta": {
+            "num_ranks": num_ranks,
+            "num_nodes": args.num_nodes,
+            "local_world_size": args.local_world_size,
+            "E": E,
+            "E_local": e_loc,
+            "H": H,
+            "I": I,
+            "K": K,
+            "SH": SH,
+            "ws96_bytes": lay96.num_aligned_bytes,
+            "master_addr": args.master_addr,
+        },
+        "cases": {},
+        "traces": {},
+    }
+
+    def run_tl(
+        kname: str,
+        T: int,
+        x_fp8: torch.Tensor,
+        x_sf: torch.Tensor,
+        t_idx: torch.Tensor,
+        t_w: torch.Tensor,
+        *,
+        is_urma: bool,
+        use_sentinel: bool,
+        det_runs: int = 3,
+        do_bench: bool = True,
+        trace_off: int = 0,
+    ):
+        kern, layout = kernels[kname]
+        ws_slice = buf_u8[: max(layout.num_aligned_bytes, trace_off + 4096) if trace_off else layout.num_aligned_bytes]
+        torch.npu.synchronize()
+        dist.barrier(group)
+        layout.init_workspace(buf_u8[: layout.num_aligned_bytes], use_sentinel=use_sentinel)
+        if trace_off:
+            buf_u8[trace_off : trace_off + 4096].zero_()
+        torch.npu.synchronize()
+        dist.barrier(group)
+        views = layout.slice_views(buf_u8)
+        views["in_x"][:T].copy_(x_fp8)
+        views["in_x_sf"][:T].copy_(x_sf.view(torch.uint16))
+        views["topk_idx"][:T].copy_(t_idx)
+        views["topk_weights"][:T].copy_(t_w)
+        torch.npu.synchronize()
+        dist.barrier(group)
+
+        cap_v = layout.num_max_tokens_per_rank
+        y_first = torch.full((cap_v, H), float("nan"), dtype=torch.bfloat16, device="npu")
+        y_tmp = torch.full((cap_v, H), float("nan"), dtype=torch.bfloat16, device="npu")
+        cum = torch.zeros((e_loc,), dtype=torch.int32, device="npu")
+
+        def launch(out_t):
+            if is_urma:
+                kern(
+                    ws_slice, peer_offsets,
+                    views["in_x"], views["in_x_sf"],
+                    views["r_l1_x"], views["r_l1_sf"],
+                    views["r_l2_x"], views["r_l2_sf"], views["r_out"],
+                    views["sh_l2_x"], views["sh_l2_sf"], views["sh_out"],
+                    w1_t[0], w1_t[1], w2_t[0], w2_t[1],
+                    sh1_t[0], sh1_t[1], sh2_t[0], sh2_t[1],
+                    rms_w, out_t, cum, T, rank, CLAMP, EPS,
+                    urma_mgr.device_channels_addr, urma_mgr.urma_rows,
+                )
+            else:
+                kern(
+                    ws_slice, peer_offsets,
+                    views["in_x"], views["in_x_sf"],
+                    views["r_l1_x"], views["r_l1_sf"],
+                    views["r_l2_x"], views["r_l2_sf"], views["r_out"],
+                    views["sh_l2_x"], views["sh_l2_sf"], views["sh_out"],
+                    w1_t[0], w1_t[1], w2_t[0], w2_t[1],
+                    sh1_t[0], sh1_t[1], sh2_t[0], sh2_t[1],
+                    rms_w, out_t, cum, T, rank, CLAMP, EPS,
+                )
+
+        launch(y_first)
+        torch.npu.synchronize()
+        dist.barrier(group)
+        urma_rows_sum = int(sum_all(float(urma_mgr.urma_rows.sum().item()) if is_urma else 0.0, group))
+
+        det_neq = 0
+        for _ in range(det_runs):
+            y_tmp.fill_(float("nan"))
+            launch(y_tmp)
+            torch.npu.synchronize()
+            dist.barrier(group)
+            det_neq += int((y_first[:T].view(torch.int16) != y_tmp[:T].view(torch.int16)).sum().item())
+        det_tot = int(sum_all(float(det_neq), group))
+        nan_tot = int(sum_all(float((torch.isnan(y_first[:T].float()).sum() + torch.isinf(y_first[:T].float()).sum()).item()), group))
+
+        prof_info = {}
+        if do_bench:
+            p = bench_kernel_timing(
+                lambda: launch(y_first),
+                kernel_names="kernel",
+                num_warmups=args.warmups,
+                num_tests=args.tests,
+                group=group,
+            )
+            p_max, p_mean, p_min = gather_stats(p.dur_us, group, num_ranks)
+            prof_info = {
+                "max_us": round(p_max, 2),
+                "mean_us": round(p_mean, 2),
+                "min_us": round(p_min, 2),
+                "spread_us": round(p_max - p_min, 2),
+                "r0_us": round(p.dur_us, 2),
+                "r0_aic_mad": round(p.aic_mad * 100, 2),
+                "r0_aic_mte2": round(p.aic_mte2 * 100, 2),
+                "r0_aic_mte1": round(p.aic_mte1 * 100, 2),
+                "r0_aic_fix": round(p.aic_fixpipe * 100, 2),
+                "r0_aiv_vec": round(p.aiv_vec * 100, 2),
+                "r0_aiv_mte2": round(p.aiv_mte2 * 100, 2),
+                "r0_aiv_mte3": round(p.aiv_mte3 * 100, 2),
+                "r0_aic_cycles": int(p.aic_total_cycles),
+                "r0_aiv_cycles": int(p.aiv_total_cycles),
+            }
+
+        trace_raw = None
+        if trace_off:
+            # Capture one clean run after warmup
+            buf_u8[trace_off : trace_off + 4096].zero_()
+            torch.npu.synchronize()
+            dist.barrier(group)
+            launch(y_tmp)
+            torch.npu.synchronize()
+            dist.barrier(group)
+            trace_raw = buf_u8[trace_off : trace_off + 4096].view(torch.int64).reshape(32, 16).clone()
+
+        return y_first[:T].clone(), det_tot, nan_tot, urma_rows_sum, prof_info, trace_raw
+
+    def run_ac(sb_use, T: int, x_fp8: torch.Tensor, x_sf: torch.Tensor, t_idx: torch.Tensor, t_w: torch.Tensor):
+        if not run_ascendc:
+            return None, {
+                "max_us": 0.0, "mean_us": 0.0, "min_us": 0.0, "spread_us": 0.0,
+                "r0_us": 0.0, "r0_aic_mad": 0.0, "r0_aic_mte2": 0.0, "r0_aic_mte1": 0.0,
+                "r0_aic_fix": 0.0, "r0_aiv_vec": 0.0, "r0_aiv_mte2": 0.0, "r0_aiv_mte3": 0.0,
+                "r0_aic_cycles": 0, "r0_aiv_cycles": 0, "skipped": True,
+            }
+        torch.npu.synchronize()
+        dist.barrier(group)
+        sb_use.buffer.zero_()
+        torch.npu.synchronize()
+        dist.barrier(group)
+        sb_use.x[:T].copy_(x_fp8)
+        sb_use.x_sf[:T].copy_(x_sf)
+        sb_use.topk_idx[:T].copy_(t_idx)
+        sb_use.topk_weights[:T].copy_(t_w)
+        torch.npu.synchronize()
+        dist.barrier(group)
+        y_ac = torch.full((T, H), float("nan"), dtype=torch.bfloat16, device="npu")
+        cum_ac = torch.zeros((e_loc,), dtype=torch.int32, device="npu")
+
+        def launch_ac():
+            deep_gemm.fp8_fp4_mega_moe(
+                y_ac, w1_ac, w2_ac, sb_use,
+                shared_l1_weights=sh1_ac, shared_l2_weights=sh2_ac,
+                cumulative_local_expert_recv_stats=cum_ac,
+                activation_clamp=CLAMP, rms_weight=rms_w, rms_eps=EPS, low_latency=True,
+            )
+
+        for _ in range(3):
+            launch_ac()
+        torch.npu.synchronize()
+        dist.barrier(group)
+        y_ref = y_ac.clone()
+        p = bench_kernel_timing(
+            launch_ac,
+            kernel_names="mega_moe_impl",
+            num_warmups=args.warmups,
+            num_tests=args.tests,
+            group=group,
+        )
+        p_max, p_mean, p_min = gather_stats(p.dur_us, group, num_ranks)
+        prof_info = {
+            "max_us": round(p_max, 2),
+            "mean_us": round(p_mean, 2),
+            "min_us": round(p_min, 2),
+            "spread_us": round(p_max - p_min, 2),
+            "r0_us": round(p.dur_us, 2),
+            "r0_aic_mad": round(p.aic_mad * 100, 2),
+            "r0_aic_mte2": round(p.aic_mte2 * 100, 2),
+            "r0_aic_mte1": round(p.aic_mte1 * 100, 2),
+            "r0_aic_fix": round(p.aic_fixpipe * 100, 2),
+            "r0_aiv_vec": round(p.aiv_vec * 100, 2),
+            "r0_aiv_mte2": round(p.aiv_mte2 * 100, 2),
+            "r0_aiv_mte3": round(p.aiv_mte3 * 100, 2),
+            "r0_aic_cycles": int(p.aic_total_cycles),
+            "r0_aiv_cycles": int(p.aiv_total_cycles),
+        }
+        return y_ref, prof_info
+
+    # ==================================================================
+    # PART 1: Primary EP64 Spec T=96 (B=16, s=6), Uniform Routing
+    # ==================================================================
+    x96, x96_sf = make_npu_fp8((96, H), 42000 + rank)
+    idx96_u, w96_u = make_ep64_topk(96, K, E, rank, "uniform", seed_offset=0)
+
+    # 1a. TileLang URMA + Sentinel
+    y_urma, det_u, nan_u, urma_rows_u, prof_urma, _ = run_tl(
+        "urma_sent_96", 96, x96, x96_sf, idx96_u, w96_u, is_urma=True, use_sentinel=True, det_runs=3
+    )
+    # 1b. TileLang MTE + Sentinel
+    y_msent, det_ms, nan_ms, _, prof_msent, _ = run_tl(
+        "mte_sent_96", 96, x96, x96_sf, idx96_u, w96_u, is_urma=False, use_sentinel=True, det_runs=2
+    )
+    # 1c. TileLang MTE non-Sentinel (Round 3A)
+    y_mnos, det_mn, nan_mn, _, prof_mnos, _ = run_tl(
+        "mte_nosent_96", 96, x96, x96_sf, idx96_u, w96_u, is_urma=False, use_sentinel=False, det_runs=2
+    )
+    # 1d. DeepGEMM-Ascend
+    y_ac96, prof_ac96 = run_ac(sb96, 96, x96, x96_sf, idx96_u, w96_u)
+
+    neq_urma_msent = int(sum_all(float((y_urma.view(torch.int16) != y_msent.view(torch.int16)).sum().item()), group))
+    neq_urma_mnos = int(sum_all(float((y_urma.view(torch.int16) != y_mnos.view(torch.int16)).sum().item()), group))
+    neq_urma_ac = int(sum_all(float((y_urma.view(torch.int16) != y_ac96.view(torch.int16)).sum().item()), group)) if y_ac96 is not None else -1
+    cos_u, rel_u, max_u = verify_sampled_reference(
+        rank, num_ranks, group, x96, x96_sf, idx96_u, w96_u,
+        w1_raw, w2_raw, sh1_raw, sh2_raw, rms_w, EPS, CLAMP, y_urma,
+        has_rms_norm=True, soft_clamp=False, shared_routed_post_scale=None, sample_tokens=16,
+    )
+
+    # Derive exact hardware system-cycle clock frequency from msprof (aic_cycles / dur_us -> MHz, or Ascend 950 50MHz system counter)
+    # Note: asc_get_system_cycle() uses the fixed system counter (50 MHz on Ascend950 -> verify via ratio vs msprof!)
+    results["cases"]["T96_uniform"] = {
+        "TL_URMA_Sentinel": {**prof_urma, "det_neq_4runs": det_u, "nan": nan_u, "urma_rows": urma_rows_u, "cos_fp32": round(cos_u, 6), "rel_l2_fp32": rel_u, "max_abs_fp32": round(max_u, 5)},
+        "TL_MTE_Sentinel": {**prof_msent, "det_neq": det_ms, "nan": nan_ms, "neq_vs_urma": neq_urma_msent},
+        "TL_MTE_NoSentinel": {**prof_mnos, "det_neq": det_mn, "nan": nan_mn, "neq_vs_urma": neq_urma_mnos},
+        "AscendC_DeepGEMM": {**prof_ac96, "neq_vs_tl_urma": neq_urma_ac},
+    }
+    if rank == 0:
+        print("\n=== [PART 1] Primary EP64 T=96 Uniform (E=576, K=8, H=7168, I=3072, SH=1) ===", flush=True)
+        print(f"  TL URMA+Sent : max={prof_urma['max_us']:.2f} mean={prof_urma['mean_us']:.2f} min={prof_urma['min_us']:.2f} us | det4={det_u} nan={nan_u} urma_rows={urma_rows_u} | fp32 cos={cos_u:.6f} rel_l2={rel_u:.4e} | mad={prof_urma['r0_aic_mad']}%", flush=True)
+        print(f"  TL MTE+Sent  : max={prof_msent['max_us']:.2f} mean={prof_msent['mean_us']:.2f} min={prof_msent['min_us']:.2f} us | det={det_ms} neq_vs_urma={neq_urma_msent}", flush=True)
+        print(f"  TL MTE NoSent: max={prof_mnos['max_us']:.2f} mean={prof_mnos['mean_us']:.2f} min={prof_mnos['min_us']:.2f} us | det={det_mn} neq_vs_urma={neq_urma_mnos}", flush=True)
+        if run_ascendc and prof_ac96["max_us"] > 0:
+            print(f"  AscendC DG   : max={prof_ac96['max_us']:.2f} mean={prof_ac96['mean_us']:.2f} min={prof_ac96['min_us']:.2f} us | neq_vs_tl_urma={neq_urma_ac} | TL_URMA/AC={prof_urma['max_us']/prof_ac96['max_us']:.4f}x | mad={prof_ac96['r0_aic_mad']}%", flush=True)
+        else:
+            print("  AscendC DG   : SKIPPED", flush=True)
+
+    # 1e. GLM soft_clamp=True + URMA
+    y_sc, det_sc, nan_sc, urma_sc, prof_sc, _ = run_tl(
+        "urma_sc_96", 96, x96, x96_sf, idx96_u, w96_u, is_urma=True, use_sentinel=True, det_runs=2
+    )
+    cos_sc, rel_sc, max_sc = verify_sampled_reference(
+        rank, num_ranks, group, x96, x96_sf, idx96_u, w96_u,
+        w1_raw, w2_raw, sh1_raw, sh2_raw, rms_w, EPS, CLAMP, y_sc,
+        has_rms_norm=True, soft_clamp=True, shared_routed_post_scale=None, sample_tokens=16,
+    )
+    results["cases"]["T96_uniform_GLM_soft_clamp"] = {
+        **prof_sc, "det_neq": det_sc, "nan": nan_sc, "urma_rows": urma_sc,
+        "cos_fp32": round(cos_sc, 6), "rel_l2_fp32": rel_sc, "max_abs_fp32": round(max_sc, 5),
+    }
+
+    # 1f. SGLang post_scale=2.5 + soft_clamp=True + URMA (all-valid & masked -1)
+    y_sg, det_sg, nan_sg, urma_sg, prof_sg, _ = run_tl(
+        "urma_sglang_96", 96, x96, x96_sf, idx96_u, w96_u, is_urma=True, use_sentinel=True, det_runs=2
+    )
+    cos_sg, rel_sg, max_sg = verify_sampled_reference(
+        rank, num_ranks, group, x96, x96_sf, idx96_u, w96_u,
+        w1_raw, w2_raw, sh1_raw, sh2_raw, rms_w, EPS, CLAMP, y_sg,
+        has_rms_norm=False, soft_clamp=True, shared_routed_post_scale=POST_SCALE, sample_tokens=16,
+    )
+    idx96_m = idx96_u.clone()
+    gen_m = torch.Generator(device="cpu").manual_seed(9900 + rank)
+    drop_m = (torch.rand((96, K), generator=gen_m, device="cpu") < 0.25).to(device="npu")
+    drop_m[0, :] = True
+    drop_m[1, :4] = True
+    idx96_m[drop_m] = -1
+    y_sgm, det_sgm, nan_sgm, urma_sgm, _, _ = run_tl(
+        "urma_sglang_96", 96, x96, x96_sf, idx96_m, w96_u, is_urma=True, use_sentinel=True, det_runs=2, do_bench=False
+    )
+    cos_sgm, rel_sgm, max_sgm = verify_sampled_reference(
+        rank, num_ranks, group, x96, x96_sf, idx96_m, w96_u,
+        w1_raw, w2_raw, sh1_raw, sh2_raw, rms_w, EPS, CLAMP, y_sgm,
+        has_rms_norm=False, soft_clamp=True, shared_routed_post_scale=POST_SCALE, sample_tokens=16,
+    )
+    results["cases"]["T96_uniform_SGLang_GLM"] = {
+        **prof_sg, "det_neq": det_sg, "nan": nan_sg, "urma_rows": urma_sg,
+        "cos_fp32": round(cos_sg, 6), "rel_l2_fp32": rel_sg,
+        "masked_det_neq": det_sgm, "masked_nan": nan_sgm, "masked_cos_fp32": round(cos_sgm, 6), "masked_rel_l2_fp32": rel_sgm,
+    }
+    if rank == 0:
+        print(f"  TL URMA GLM soft_clamp: max={prof_sc['max_us']:.2f} mean={prof_sc['mean_us']:.2f} us | det={det_sc} nan={nan_sc} | cos={cos_sc:.6f} rel_l2={rel_sc:.4e}", flush=True)
+        print(f"  TL URMA SGLang+GLM    : max={prof_sg['max_us']:.2f} mean={prof_sg['mean_us']:.2f} us | det={det_sg} nan={nan_sg} cos={cos_sg:.6f} | masked(-1): det={det_sgm} cos={cos_sgm:.6f}", flush=True)
+
+    # ==================================================================
+    # PART 2: Skew Stress (T=96 Zipf p=1.1) & Generalized Shapes (T=4,16,24,192)
+    # ==================================================================
+    idx96_s, w96_s = make_ep64_topk(96, K, E, rank, "skew", seed_offset=1)
+    # Measure exact global expert load distribution across all 64 ranks
+    cnt_local = torch.bincount(idx96_s.reshape(-1), minlength=E).to(torch.int64)
+    dist.all_reduce(cnt_local, op=dist.ReduceOp.SUM, group=group)
+    max_exp_toks = int(cnt_local.max().item())
+    p95_exp_toks = int(torch.quantile(cnt_local.float().cpu(), 0.95).item())
+
+    y_sk_u, det_sku, nan_sku, urma_sku, prof_sk_u, _ = run_tl(
+        "urma_sent_96", 96, x96, x96_sf, idx96_s, w96_s, is_urma=True, use_sentinel=True, det_runs=2
+    )
+    y_sk_ac, prof_sk_ac = run_ac(sb96, 96, x96, x96_sf, idx96_s, w96_s)
+    neq_sk = int(sum_all(float((y_sk_u.view(torch.int16) != y_sk_ac.view(torch.int16)).sum().item()), group)) if y_sk_ac is not None else -1
+    results["cases"]["T96_skew_p1.1"] = {
+        "max_expert_tokens": max_exp_toks,
+        "p95_expert_tokens": p95_exp_toks,
+        "TL_URMA_Sentinel": {**prof_sk_u, "det_neq": det_sku, "nan": nan_sku, "urma_rows": urma_sku},
+        "AscendC_DeepGEMM": {**prof_sk_ac, "neq_vs_tl_urma": neq_sk},
+    }
+    if rank == 0:
+        print(f"\n=== [PART 2] Skew & Generalized EP64 Shapes ===", flush=True)
+        ac_sk_str = f"AC={prof_sk_ac['max_us']:.2f} (mean {prof_sk_ac['mean_us']:.2f}) | TL/AC={prof_sk_u['max_us']/prof_sk_ac['max_us']:.4f}x | neq={neq_sk}" if (run_ascendc and prof_sk_ac["max_us"] > 0) else "AC=SKIPPED"
+        print(f"  T=96  skew(p1.1, max_e={max_exp_toks}): TL_URMA={prof_sk_u['max_us']:.2f} (mean {prof_sk_u['mean_us']:.2f}) | {ac_sk_str}", flush=True)
+
+    for T_g, kname_g, sb_g in [(4, "urma_sent_96", sb96), (16, "urma_sent_96", sb96), (24, "urma_sent_96", sb96)] + (
+        [(192, "urma_sent_192", sb192)] if args.include_t192 else []
+    ):
+        xg, xgsf = make_npu_fp8((T_g, H), 45000 + T_g * 100 + rank)
+        idxg, wg = make_ep64_topk(T_g, K, E, rank, "uniform", seed_offset=T_g)
+        yg_tl, det_g, nan_g, urma_g, prof_g_tl, _ = run_tl(
+            kname_g, T_g, xg, xgsf, idxg, wg, is_urma=True, use_sentinel=True, det_runs=1
+        )
+        yg_ac, prof_g_ac = run_ac(sb_g, T_g, xg, xgsf, idxg, wg)
+        neq_g = int(sum_all(float((yg_tl.view(torch.int16) != yg_ac.view(torch.int16)).sum().item()), group)) if yg_ac is not None else -1
+        results["cases"][f"T{T_g}_uniform"] = {
+            "TL_URMA_Sentinel": {**prof_g_tl, "det_neq": det_g, "nan": nan_g, "urma_rows": urma_g},
+            "AscendC_DeepGEMM": {**prof_g_ac, "neq_vs_tl_urma": neq_g},
+        }
+        if rank == 0:
+            ac_g_str = f"AC={prof_g_ac['max_us']:.2f} (mean {prof_g_ac['mean_us']:.2f}) | TL/AC={prof_g_tl['max_us']/prof_g_ac['max_us']:.4f}x | neq={neq_g}" if (run_ascendc and prof_g_ac["max_us"] > 0) else "AC=SKIPPED"
+            print(f"  T={T_g:<3d} uniform          : TL_URMA={prof_g_tl['max_us']:.2f} (mean {prof_g_tl['mean_us']:.2f}) | {ac_g_str}", flush=True)
+
+    # ==================================================================
+    # PART 3: Real 64-Card 5-Stage Hardware Breakdown (Modeling Calibration!)
+    # ==================================================================
+    # First calibrate asc_get_system_cycle() counter frequency (MHz) directly against msprof dur_us on T=96 URMA!
+    trace_specs = [
+        ("T96_uniform_URMA",       "tr_urma_96",     96, x96, x96_sf, idx96_u, w96_u, True,  True,  prof_urma["r0_us"]),
+        ("T96_uniform_MTE_Sent",   "tr_mte_sent_96", 96, x96, x96_sf, idx96_u, w96_u, False, True,  prof_msent["r0_us"]),
+        ("T96_uniform_MTE_NoSent", "tr_mte_nos_96",  96, x96, x96_sf, idx96_u, w96_u, False, False, prof_mnos["r0_us"]),
+        ("T96_skew_URMA",          "tr_urma_96",     96, x96, x96_sf, idx96_s, w96_s, True,  True,  prof_sk_u["r0_us"]),
+    ]
+    x4, x4_sf = make_npu_fp8((4, H), 45400 + rank)
+    idx4, w4 = make_ep64_topk(4, K, E, rank, "uniform", seed_offset=4)
+    trace_specs.append(
+        ("T4_uniform_URMA", "tr_urma_96", 4, x4, x4_sf, idx4, w4, True, True, results["cases"]["T4_uniform"]["TL_URMA_Sentinel"]["r0_us"])
+    )
+
+    if rank == 0:
+        print("\n=== [PART 3] Real 64-Card 5-Stage Hardware Trace Breakdown (Modeling Calibration) ===", flush=True)
+
+    # Ascend 950 asc_get_system_cycle() ticks at 50.0 MHz (verify on first trace against msprof r0_us!)
+    sys_freq_mhz = 50.0
+    for idx_t, (tlabel, tkname, T_t, xt, xtsf, idxt, wt, is_u, use_s, ref_r0_us) in enumerate(trace_specs):
+        _, _, _, _, _, tr_raw = run_tl(
+            tkname, T_t, xt, xtsf, idxt, wt,
+            is_urma=is_u, use_sentinel=use_s, det_runs=0, do_bench=False, trace_off=trace_off96
+        )
+        if idx_t == 0:
+            # Verify system counter frequency using raw total cycles vs msprof r0_us
+            t0_v = tr_raw[:, 0].cpu().to(torch.int64)
+            t8_v = tr_raw[:, 8].cpu().to(torch.int64)
+            raw_cyc = float((t8_v[t8_v > 0].max() - t0_v[t0_v > 0].min()).item())
+            est_mhz = raw_cyc / max(ref_r0_us, 1.0)
+            # Snap to 50.0 if within 15%, else keep empirical est_mhz (e.g., 1650 MHz core cycle counter!)
+            if 40.0 <= est_mhz <= 60.0:
+                sys_freq_mhz = 50.0
+            else:
+                # Broadcast rank 0's empirical MHz across all ranks
+                ft = torch.tensor([est_mhz], dtype=torch.float64, device="npu")
+                dist.broadcast(ft, src=0, group=group)
+                sys_freq_mhz = float(ft.item())
+            results["meta"]["sys_counter_freq_mhz"] = round(sys_freq_mhz, 2)
+            if rank == 0:
+                print(f"  [Trace Clock] raw_cyc={raw_cyc:.0f}, msprof_r0={ref_r0_us:.2f} us -> est={est_mhz:.2f} MHz (using {sys_freq_mhz:.2f} MHz)", flush=True)
+
+        st_local = decode_trace_stages(tr_raw, sys_freq_mhz)
+        st_agg = {}
+        for k_s, v_s in st_local.items():
+            mx, mn, mi = gather_stats(v_s, group, num_ranks)
+            st_agg[k_s] = {"max": round(mx, 2), "mean": round(mn, 2), "min": round(mi, 2)}
+        results["traces"][tlabel] = st_agg
+        if rank == 0:
+            print(
+                f"  {tlabel:<22s} | meta={st_agg['T_meta_us']['max']:5.1f} (avg {st_agg['T_meta_us']['mean']:4.1f}) "
+                f"| fw_wait={st_agg['T_first_wave_wait_us']['max']:5.1f} (avg {st_agg['T_first_wave_wait_us']['mean']:4.1f}) "
+                f"| cmp={st_agg['T_compute_main_us']['max']:5.1f} | aiv0_w={st_agg['T_aiv0_weights_us']['max']:5.1f} "
+                f"| tail_comm={st_agg['T_tail_comm_us']['max']:5.1f} (avg {st_agg['T_tail_comm_us']['mean']:4.1f}) "
+                f"| reduce={st_agg['T_final_reduce_us']['max']:5.1f} (avg {st_agg['T_final_reduce_us']['mean']:4.1f}) "
+                f"| clean={st_agg['T_cleanup_us']['max']:4.1f} | tot={st_agg['T_total_cyc_us']['max']:5.1f} us",
+                flush=True,
+            )
+
+    if rank == 0 and args.output_json:
+        out_p = Path(args.output_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(results, indent=2), encoding="utf-8")
+        print(f"\n[EP64] Saved full 64-card results JSON -> {out_p}", flush=True)
+
+    urma_mgr.destroy()
+    sb96.destroy()
+    if sb192 is not None:
+        sb192.destroy()
+    dist.barrier(group)
+    dist.destroy_process_group()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--node-rank", type=int, default=int(os.environ.get("NODE_RANK", os.environ.get("RANK", "0"))))
+    p.add_argument("--num-nodes", type=int, default=int(os.environ.get("NNODES", os.environ.get("WORLD_SIZE", "8"))))
+    p.add_argument("--local-world-size", type=int, default=8)
+    p.add_argument("--master-addr", type=str, default=os.environ.get("MASTER_ADDR", "172.27.9.101"))
+    p.add_argument("--master-port", type=int, default=int(os.environ.get("MASTER_PORT", "29861")))
+    p.add_argument("--init-file", type=str, default=os.environ.get("INIT_FILE", ""))
+    p.add_argument("--warmups", type=int, default=3)
+    p.add_argument("--tests", type=int, default=8)
+    p.add_argument("--include-t192", action="store_true", default=True)
+    p.add_argument("--no-t192", dest="include_t192", action="store_false")
+    p.add_argument("--skip-ascendc", action="store_true", default=False,
+                   help="Skip DeepGEMM AscendC comparison (only run TileLang variants + 5-stage trace).")
+    p.add_argument("--precompile-only", action="store_true", default=False,
+                   help="Offline compile all 9 EP64 TileLang variants with Target('ascend') without touching any NPU.")
+    p.add_argument("--output-json", type=str, default=str(_THIS_DIR / "ep64_results.json"))
+    args = p.parse_args()
+    if args.precompile_only:
+        from tvm.target import Target
+        num_ranks = args.num_nodes * args.local_world_size
+        E, H, I, K, SH = 576, 7168, 3072, 8, 1
+        lay96 = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I)
+        trace_off96 = lay96.num_aligned_bytes
+        specs = [
+            ("urma_sent_96",   dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0)),
+            ("mte_sent_96",    dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0)),
+            ("mte_nosent_96",  dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0)),
+            ("urma_sc_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=None, trace_offset_bytes=0)),
+            ("urma_sglang_96", dict(cap=96,  has_rms_norm=False, low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=2.5,  trace_offset_bytes=0)),
+            ("tr_urma_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=trace_off96)),
+            ("tr_mte_sent_96", dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=trace_off96)),
+            ("tr_mte_nos_96",  dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=trace_off96)),
+        ]
+        if args.include_t192:
+            specs.append(
+                ("urma_sent_192", dict(cap=192, has_rms_norm=True, low_latency=True, combine_urma=True, use_sentinel_combine=True, soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0))
+            )
+        t0 = time.time()
+        with Target("ascend"):
+            for name, kw in specs:
+                ts = time.time()
+                cap_v = kw["cap"]
+                bkw = {k: v for k, v in kw.items() if k != "cap"}
+                _, lay = build_mega_moe_stage4(
+                    num_ranks=num_ranks, num_experts=E, num_shared_experts=SH,
+                    num_max_tokens_per_rank=cap_v, num_topk=K, hidden=H, intermediate_hidden=I,
+                    **bkw,
+                )
+                print(f"[PRECOMPILE] {name:<16s} OK in {time.time()-ts:5.2f}s (ws={lay.num_aligned_bytes:,} B)", flush=True)
+        print(f"[PRECOMPILE] All {len(specs)} EP64 variants cached in {time.time()-t0:.2f}s -> {os.environ.get('TILELANG_CACHE_DIR')}", flush=True)
+        return
+    mp.spawn(worker, args=(args,), nprocs=args.local_world_size, join=True)
+
+
+if __name__ == "__main__":
+    main()
