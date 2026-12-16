@@ -51,8 +51,10 @@ def main():
         urma_ref_label = "live" if (ac_mode == "URMA" and live_ac_max > 0) else "ref"
         rows_t1 = [
             ("`TL_URMA_Sentinel`", c96.get("TL_URMA_Sentinel")),
+            ("`TL_URMA_Sentinel_RouteB`", c96.get("TL_URMA_Sentinel_RouteB")),
             ("`TL_URMA_GLM_soft_clamp`", ep64["cases"].get("T96_uniform_GLM_soft_clamp")),
             ("`TL_URMA_SGLang_GLM`", ep64["cases"].get("T96_uniform_SGLang_GLM")),
+            ("`TL_URMA_SGLang_GLM_RouteB`", ep64["cases"].get("T96_uniform_SGLang_GLM_RouteB")),
             ("`TL_MTE_Sentinel`", c96.get("TL_MTE_Sentinel")),
             ("`TL_MTE_NoSentinel`", c96.get("TL_MTE_NoSentinel")),
             (f"`AscendC_DeepGEMM ({ac_mode})`", c96.get("AscendC_DeepGEMM")),
@@ -119,6 +121,12 @@ def main():
         ac_str = f"{ac_u:.2f}" if ac_u and ac_u > 0 else "—"
         ratio_str = f"`{tl_u/ac_u:.4f}x`" if ac_u and ac_u > 0 else "—"
         lines.append(f"| `{ck}` | **{tl_u:.2f}** | {ac_str} | {ratio_str} | `{neq}` | {pr_str} | **{delta_str}** |")
+        if "TL_URMA_Sentinel_RouteB" in c:
+            rb_u = c["TL_URMA_Sentinel_RouteB"]["max_us"]
+            rb_neq = c["TL_URMA_Sentinel_RouteB"].get("neq_vs_urma", "—")
+            rb_ratio = f"`{rb_u/ac_u:.4f}x`" if ac_u and ac_u > 0 else "—"
+            rb_delta = f"{rb_u - pr_tl:+.2f}" if isinstance(pr_tl, (int, float)) else "—"
+            lines.append(f"| `{ck}_RouteB` | **{rb_u:.2f}** | {ac_str} | {rb_ratio} | `neqA={rb_neq}` | {pr_str} | **{rb_delta}** |")
     lines.append("")
 
     # Table 3: 5-stage hardware trace breakdown

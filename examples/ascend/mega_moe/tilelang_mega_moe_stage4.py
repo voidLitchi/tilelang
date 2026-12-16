@@ -628,6 +628,8 @@ def build_mega_moe_stage4(
     shared_routed_post_scale: float | None = None,
     combine_urma: bool = False,
     use_sentinel_combine: bool | None = None,
+    early_shared_l2: bool = False,
+    rms_sentinel_half_db: bool = True,
     trace_offset_bytes: int = 0,
     sim_meta_delay_cycles: int = 0,
     sim_pull_delay_cycles: int = 0,
@@ -710,6 +712,8 @@ def build_mega_moe_stage4(
         f"#define TL_S4_USE_SENTINEL {1 if use_sentinel else 0}\n"
         f"#define TL_S4_COMBINE_URMA {1 if combine_urma else 0}\n"
         f"#define TL_S4_SOFT_CLAMP {1 if soft_clamp else 0}\n"
+        f"#define TL_S4_EARLY_SHARED_L2 {1 if early_shared_l2 else 0}\n"
+        f"#define TL_S4_RMS_SENTINEL_HALF_DB {1 if rms_sentinel_half_db else 0}\n"
         f"#define TL_S4_TRACE_OFFSET {int(trace_offset_bytes)}ull\n"
         f"#define TL_S4_SIM_META_DELAY_CYCLES {int(sim_meta_delay_cycles)}ull\n"
         f"#define TL_S4_SIM_PULL_DELAY_CYCLES {int(sim_pull_delay_cycles)}ull\n"

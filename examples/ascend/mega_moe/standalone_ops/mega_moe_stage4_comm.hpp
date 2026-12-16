@@ -58,6 +58,12 @@
 #ifndef TL_S4_SOFT_CLAMP
 #define TL_S4_SOFT_CLAMP 0
 #endif
+#ifndef TL_S4_EARLY_SHARED_L2
+#define TL_S4_EARLY_SHARED_L2 0
+#endif
+#ifndef TL_S4_RMS_SENTINEL_HALF_DB
+#define TL_S4_RMS_SENTINEL_HALF_DB 1
+#endif
 #ifndef TL_S4_TRACE_OFFSET
 #define TL_S4_TRACE_OFFSET 0ull
 #endif
@@ -152,6 +158,8 @@ inline constexpr bool kCombineUrma = (TL_S4_COMBINE_URMA != 0);
 inline constexpr bool kSoftClamp = (TL_S4_SOFT_CLAMP != 0);
 inline constexpr bool kSentinel = kLowLatency && kUseSentinelCombine;
 static_assert(!kCombineUrma || kSentinel, "TL_S4_COMBINE_URMA requires TL_S4_LOW_LATENCY and TL_S4_USE_SENTINEL");
+inline constexpr bool kEarlySharedL2 = (TL_S4_EARLY_SHARED_L2 != 0) && kLowLatency && (TL_S4_NUM_SHARED_EXPERTS > 0);
+inline constexpr bool kRmsSentinelHalfDb = (TL_S4_RMS_SENTINEL_HALF_DB != 0);
 inline constexpr uint64_t kTraceOffset = static_cast<uint64_t>(TL_S4_TRACE_OFFSET);
 inline constexpr uint64_t kSimMetaDelayCycles = static_cast<uint64_t>(TL_S4_SIM_META_DELAY_CYCLES);
 inline constexpr uint64_t kSimPullDelayCycles = static_cast<uint64_t>(TL_S4_SIM_PULL_DELAY_CYCLES);
@@ -1489,8 +1497,8 @@ __aicore__ inline uint32_t take_linear_task(
         BlockPhase phase;
         if (!kSkipShared && shared_l1_base < num_shared_l1_tasks) {
             phase = BlockPhase::kSharedLinear1;
-        } else if (!kSkipShared && metadata_ready && shared_l2_base < num_shared_l2_tasks &&
-                   (!kLowLatency || (l1_base >= num_l1_tasks && l2_base >= num_l2_tasks))) {
+        } else if (!kSkipShared && (kEarlySharedL2 || metadata_ready) && shared_l2_base < num_shared_l2_tasks &&
+                   (!kLowLatency || kEarlySharedL2 || (l1_base >= num_l1_tasks && l2_base >= num_l2_tasks))) {
             phase = BlockPhase::kSharedLinear2;
         } else {
             block_phase = metadata_ready ? BlockPhase::kDone : BlockPhase::kNone;
@@ -1508,10 +1516,10 @@ __aicore__ inline uint32_t take_linear_task(
 
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
         const uint32_t phase_offsets[4]{
-            num_shared_l1_tasks,
-            num_shared_l1_tasks + num_l1_tasks,
+            kEarlySharedL2 ? (num_shared_l1_tasks + num_shared_l2_tasks) : num_shared_l1_tasks,
+            kEarlySharedL2 ? (num_shared_l1_tasks + num_shared_l2_tasks + num_l1_tasks) : (num_shared_l1_tasks + num_l1_tasks),
             0,
-            num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
+            kEarlySharedL2 ? num_shared_l1_tasks : (num_shared_l1_tasks + num_l1_tasks + num_l2_tasks)};
         const uint32_t local_task_idx =
             state.task_base[phase_idx] +
             (local_core_idx + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;
@@ -1950,6 +1958,53 @@ __simd_callee__ inline void combine_reduce_rms_sentinel_f32_vec(
     asc_add(square_sum, square_sum, sum1, mask_b32);
 }
 
+template <bool kHasShared, bool kCheck512BOnly, bool kIsSecondHalf = false, bool kCheckSentinel = true>
+__simd_vf__ inline void vf_combine_reduce_rms_sentinel_f32_half(
+    __ubuf__ bfloat16_t* inputs,
+    __ubuf__ float* sum_f32,
+    uint32_t num_routed,
+    uint32_t num_channels,
+    __ubuf__ float* row_square_sum,
+    __ubuf__ uint16_t* status,
+    uint32_t status_idx) {
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, 0);
+    vector_uint16_t smax0, smax1;
+    if constexpr (kCheckSentinel) {
+        asc_duplicate_scalar(smax0, uint16_t{0});
+        asc_duplicate_scalar(smax1, uint16_t{0});
+    }
+    vector_float square_sum;
+    if constexpr (kIsSecondHalf) {
+        asc_loadalign(square_sum, row_square_sum);
+    } else {
+        asc_duplicate_scalar(square_sum, 0.0f);
+    }
+    auto sum_f32_ptr = sum_f32;
+    if constexpr (kCheckSentinel && kCheck512BOnly) {
+        for (uint32_t ch = 0; ch < num_channels; ch += 2 * kNumChannelsPerVector) {
+            combine_reduce_rms_sentinel_f32_vec<kHasShared, false>(
+                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+            combine_reduce_rms_sentinel_f32_vec<kHasShared, true>(
+                inputs, sum_f32_ptr, ch + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+        }
+    } else {
+        for (uint32_t ch = 0; ch < num_channels; ch += kNumChannelsPerVector) {
+            combine_reduce_rms_sentinel_f32_vec<kHasShared, kCheckSentinel>(
+                inputs, sum_f32_ptr, ch, num_routed, num_channels, zero_bf16, smax0, smax1, square_sum);
+        }
+    }
+    asc_storealign(row_square_sum, square_sum, mask_b32);
+    if constexpr (kCheckSentinel) {
+        asc_max(smax0, smax0, smax1, mask_b16);
+        asc_reduce_max(smax0, smax0, mask_b16);
+        asc_storealign_1st(status, smax0, static_cast<int32_t>(status_idx));
+    }
+}
+
 template <bool kHasShared, bool kCheck512BOnly, bool kCheckSentinel = true>
 __simd_vf__ inline void vf_combine_reduce_rms_sentinel_f32(
     __ubuf__ bfloat16_t* inputs,
@@ -2302,6 +2357,11 @@ inline constexpr bool kCanFastRMSNormSentinel =
     (kWs.config.num_topk + (kHasSharedExperts ? 1u : 0u) < 32u) &&
     (kSentinelHeaderBytes + (kWs.config.num_topk + (kHasSharedExperts ? 1u : 0u)) * kWs.config.hidden * sizeof(bfloat16_t) +
      2u * kWs.config.hidden * sizeof(float) + 256u + 2u * kWs.config.hidden * sizeof(bfloat16_t) <= UBSizeBytes);
+
+inline constexpr bool kCanFastRMSNormSentinelHalfDB =
+    kRmsSentinelHalfDb && kCanFastRMSNormSentinel &&
+    ((kWs.config.hidden * sizeof(bfloat16_t)) % 1024u == 0) &&
+    ((kWs.config.hidden / 2u) % (2u * (sizeof(vector_bfloat16_t) / sizeof(bfloat16_t))) == 0);
 
 inline constexpr uint32_t kFinalRMSNormEnd =
     UBSizeBytes - ((kLowLatency && !kSentinel) ? static_cast<uint32_t>(sizeof(vector_float)) : 0u);
@@ -2929,17 +2989,80 @@ __aicore__ inline bool advance_combine_reduce(
         if (state.channel_idx == 0 && !fast_preloaded) {
             uint64_t valid_routed = 0;
             uint64_t metadata = 0;
-            const bool do_tail_probe = true;
-            for (uint32_t topk_slot_idx = 0; topk_slot_idx < kConfig.num_topk; ++topk_slot_idx) {
-                const uint32_t token_topk_idx = token_idx * kConfig.num_topk + topk_slot_idx;
-                if (topk_slot_idx == 0 || token_topk_idx % 2 == 0) {
-                    metadata = asc_load_dev(kWs.token_dst_metadata.get_ptr<uint64_t>(buffer, token_topk_idx & ~1u));
+            if constexpr (kCanFastRMSNormSentinel && kFinalCombine) {
+                constexpr uint64_t kRowBytes = kConfig.hidden * sizeof(bfloat16_t);
+                constexpr uint64_t kRouteStrideBytes = static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes;
+                constexpr uint32_t kInputsEnd = kSentinelHeaderBytes + kNumCombineInputs * kConfig.hidden * sizeof(bfloat16_t);
+                constexpr uint32_t kFastTailProbeAddr =
+                    kInputsEnd + 2u * kConfig.hidden * sizeof(float) + static_cast<uint32_t>(sizeof(vector_float)) +
+                    2u * kConfig.hidden * sizeof(bfloat16_t);
+                constexpr bool kCanBatchedTailProbe = (kFastTailProbeAddr + kConfig.num_topk * kDataBlockBytes <= UBSizeBytes);
+                if constexpr (kCanBatchedTailProbe) {
+                    auto* ub_probe = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kFastTailProbeAddr));
+                    const auto tail_src = reinterpret_cast<__gm__ uint8_t*>(
+                        combine_input + kConfig.get_combine_m_idx(0, token_idx) * kConfig.hidden + kConfig.hidden) - kDataBlockBytes;
+                    asc_copy_gm2ub_align(
+                        ub_probe, tail_src, kConfig.num_topk, kDataBlockBytes, 0, 0, false,
+                        asc_load_l2_cache_mode::NOTALLOC_KEEP, kRouteStrideBytes, kDataBlockBytes);
+                    notify<PIPE_MTE2, PIPE_S>(kTailProbeFull);
+                    uint32_t dst_ranks[kConfig.num_topk];
+                    for (uint32_t topk_slot_idx = 0; topk_slot_idx < kConfig.num_topk; ++topk_slot_idx) {
+                        const uint32_t token_topk_idx = token_idx * kConfig.num_topk + topk_slot_idx;
+                        if (topk_slot_idx == 0 || token_topk_idx % 2 == 0) {
+                            metadata = asc_load_dev(kWs.token_dst_metadata.get_ptr<uint64_t>(buffer, token_topk_idx & ~1u));
+                        }
+                        const uint32_t dst_metadata = static_cast<uint32_t>(metadata >> (32 * (token_topk_idx % 2)));
+                        dst_ranks[topk_slot_idx] = dst_metadata >> 24;
+                        if (dst_metadata == ~uint32_t{0}) {
+                            all_routes_valid = false;
+                        } else {
+                            valid_routed |= 1ull << topk_slot_idx;
+                        }
+                    }
+                    wait<PIPE_MTE2, PIPE_S>(kTailProbeFull);
+                    constexpr uint32_t kU64PerBlock = kDataBlockBytes / sizeof(uint64_t);
+                    const auto probe_u64 = reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_probe);
+                    for (uint64_t m = valid_routed; m != 0; m &= m - 1ull) {
+                        const uint32_t k = static_cast<uint32_t>(asc_ffz(~m));
+                        if (probe_u64[k * kU64PerBlock + (kU64PerBlock - 1u)] == kCombineSentinelU64) {
+                            state.blocking_rank_idx = dst_ranks[k];
+                            state.token_idx = next_token_idx;
+                            return false;
+                        }
+                    }
+                    state.active_routed_mask = valid_routed;
+                } else {
+                    for (uint32_t topk_slot_idx = 0; topk_slot_idx < kConfig.num_topk; ++topk_slot_idx) {
+                        const uint32_t token_topk_idx = token_idx * kConfig.num_topk + topk_slot_idx;
+                        if (topk_slot_idx == 0 || token_topk_idx % 2 == 0) {
+                            metadata = asc_load_dev(kWs.token_dst_metadata.get_ptr<uint64_t>(buffer, token_topk_idx & ~1u));
+                        }
+                        const uint32_t dst_metadata = static_cast<uint32_t>(metadata >> (32 * (token_topk_idx % 2)));
+                        if (dst_metadata == ~uint32_t{0}) {
+                            all_routes_valid = false;
+                        } else {
+                            const auto row_ptr = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden;
+                            const auto tail_ptr = reinterpret_cast<__gm__ uint64_t*>(row_ptr + kConfig.hidden) - 1;
+                            if (asc_load_dev(tail_ptr) == kCombineSentinelU64) {
+                                state.blocking_rank_idx = dst_metadata >> 24;
+                                state.token_idx = next_token_idx;
+                                return false;
+                            }
+                            valid_routed |= 1ull << topk_slot_idx;
+                        }
+                    }
+                    state.active_routed_mask = valid_routed;
                 }
-                const uint32_t dst_metadata = static_cast<uint32_t>(metadata >> (32 * (token_topk_idx % 2)));
-                if (dst_metadata == ~uint32_t{0}) {
-                    all_routes_valid = false;
-                } else if constexpr (kSentinel) {
-                    if (do_tail_probe) {
+            } else {
+                for (uint32_t topk_slot_idx = 0; topk_slot_idx < kConfig.num_topk; ++topk_slot_idx) {
+                    const uint32_t token_topk_idx = token_idx * kConfig.num_topk + topk_slot_idx;
+                    if (topk_slot_idx == 0 || token_topk_idx % 2 == 0) {
+                        metadata = asc_load_dev(kWs.token_dst_metadata.get_ptr<uint64_t>(buffer, token_topk_idx & ~1u));
+                    }
+                    const uint32_t dst_metadata = static_cast<uint32_t>(metadata >> (32 * (token_topk_idx % 2)));
+                    if (dst_metadata == ~uint32_t{0}) {
+                        all_routes_valid = false;
+                    } else if constexpr (kSentinel) {
                         const auto row_ptr = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden;
                         const auto tail_ptr = reinterpret_cast<__gm__ uint64_t*>(row_ptr + kConfig.hidden) - 1;
                         if (asc_load_dev(tail_ptr) == kCombineSentinelU64) {
@@ -2947,15 +3070,15 @@ __aicore__ inline bool advance_combine_reduce(
                             state.token_idx = next_token_idx;
                             return false;
                         }
+                        valid_routed |= 1ull << topk_slot_idx;
+                    } else if (!is_route_ready(dst_metadata)) {
+                        state.token_idx = next_token_idx;
+                        return false;
                     }
-                    valid_routed |= 1ull << topk_slot_idx;
-                } else if (!is_route_ready(dst_metadata)) {
-                    state.token_idx = next_token_idx;
-                    return false;
                 }
-            }
-            if constexpr (kSentinel) {
-                state.active_routed_mask = valid_routed;
+                if constexpr (kSentinel) {
+                    state.active_routed_mask = valid_routed;
+                }
             }
         }
 
@@ -2971,40 +3094,105 @@ __aicore__ inline bool advance_combine_reduce(
             constexpr ub_ptr<float> ub_sq_fast(1, sizeof(vector_float) / sizeof(float), ub_weight_f32.offset(1));
             constexpr ub_ptr<bfloat16_t> ub_out_fast(1, kConfig.hidden, ub_sq_fast.offset(1));
 
-            const auto ub_inputs = ub_reduce_inputs[0].ptr();
-            uint32_t num_routed = 0;
-            if (fast_preloaded) {
-                state.routed_preloaded = 0;
-                num_routed = static_cast<uint32_t>(asc_popc(state.active_routed_mask));
-            } else {
-                wait<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
-                if (state.active_routed_mask == kRoutedMask64) {
-                    copy_gm_to_ub(ub_inputs, combine_input + kConfig.get_combine_m_idx(0, token_idx) * kConfig.hidden,
-                                  kConfig.num_topk, kConfig.hidden, kRouteStrideBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
-                    num_routed = kConfig.num_topk;
+            bool sentinel_hit = false;
+            if constexpr (kCanFastRMSNormSentinelHalfDB) {
+                constexpr uint32_t kHalfH = kConfig.hidden / 2u;
+                constexpr uint64_t kHalfBytes = static_cast<uint64_t>(kHalfH) * sizeof(bfloat16_t);
+                constexpr ub_ptr<bfloat16_t> ub_half(kNumCombineInputs, kHalfH, kSentinelHeaderBytes);
+                uint32_t num_routed = 0;
+                if (fast_preloaded) {
+                    state.routed_preloaded = 0;
+                    num_routed = static_cast<uint32_t>(asc_popc(state.active_routed_mask));
+                    if constexpr (kHasSharedExperts) {
+                        copy_gm_to_ub(ub_half[0].ptr() + num_routed * kHalfH,
+                                      shared_output + static_cast<uint64_t>(token_idx) * kConfig.hidden,
+                                      1, kHalfH, kHalfBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                    }
+                    notify<PIPE_MTE2, PIPE_V>(kReduceFull, 0);
+                    if constexpr (kHasSharedExperts) {
+                        copy_gm_to_ub(ub_half[1].ptr() + num_routed * kHalfH,
+                                      shared_output + static_cast<uint64_t>(token_idx) * kConfig.hidden + kHalfH,
+                                      1, kHalfH, kHalfBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                    }
+                    notify<PIPE_MTE2, PIPE_V>(kReduceFull, 1);
                 } else {
-                    for (uint64_t m = state.active_routed_mask; m != 0; m &= m - 1ull) {
-                        const uint32_t topk_slot_idx = static_cast<uint32_t>(asc_ffz(~m));
-                        copy_gm_to_ub(ub_inputs + num_routed * kConfig.hidden,
-                                      combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden,
-                                      1, kConfig.hidden, kRowBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
-                        ++num_routed;
+                    const auto load_half = [&](uint32_t s, uint32_t ch_off) __aicore__ -> uint32_t {
+                        wait<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, s);
+                        const auto dst_ub = ub_half[s].ptr();
+                        uint32_t nr = 0;
+                        if (state.active_routed_mask == kRoutedMask64) {
+                            copy_gm_to_ub(dst_ub, combine_input + kConfig.get_combine_m_idx(0, token_idx) * kConfig.hidden + ch_off,
+                                          kConfig.num_topk, kHalfH, kRouteStrideBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                            nr = kConfig.num_topk;
+                        } else {
+                            for (uint64_t m = state.active_routed_mask; m != 0; m &= m - 1ull) {
+                                const uint32_t topk_slot_idx = static_cast<uint32_t>(asc_ffz(~m));
+                                copy_gm_to_ub(dst_ub + nr * kHalfH,
+                                              combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + ch_off,
+                                              1, kHalfH, kHalfBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                                ++nr;
+                            }
+                        }
+                        if constexpr (kHasSharedExperts) {
+                            copy_gm_to_ub(dst_ub + nr * kHalfH,
+                                          shared_output + static_cast<uint64_t>(token_idx) * kConfig.hidden + ch_off,
+                                          1, kHalfH, kHalfBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                        }
+                        notify<PIPE_MTE2, PIPE_V>(kReduceFull, s);
+                        return nr;
+                    };
+                    num_routed = load_half(0u, 0u);
+                    (void)load_half(1u, kHalfH);
+                }
+                wait<PIPE_MTE2, PIPE_V>(kReduceFull, 0);
+                vf_combine_reduce_rms_sentinel_f32_half<kHasSharedExperts, kCheck512BOnly, false>(
+                    ub_half[0].ptr(), ub_sum_f32.ptr(), num_routed, kHalfH, ub_sq_fast.ptr(), ub_sentinel_status, 0u);
+                notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
+                wait<PIPE_MTE2, PIPE_V>(kReduceFull, 1);
+                vf_combine_reduce_rms_sentinel_f32_half<kHasSharedExperts, kCheck512BOnly, true>(
+                    ub_half[1].ptr(), ub_sum_f32.ptr() + kHalfH, num_routed, kHalfH, ub_sq_fast.ptr(), ub_sentinel_status, 1u);
+                notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 1);
+                notify<PIPE_V, PIPE_S>(kSentinelChecked, 0);
+                wait<PIPE_V, PIPE_S>(kSentinelChecked, 0);
+                const auto st_ptr = reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status);
+                sentinel_hit = (st_ptr[0] == kCombineSentinelBF16 || st_ptr[1] == kCombineSentinelBF16);
+            } else {
+                const auto ub_inputs = ub_reduce_inputs[0].ptr();
+                uint32_t num_routed = 0;
+                if (fast_preloaded) {
+                    state.routed_preloaded = 0;
+                    num_routed = static_cast<uint32_t>(asc_popc(state.active_routed_mask));
+                } else {
+                    wait<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
+                    if (state.active_routed_mask == kRoutedMask64) {
+                        copy_gm_to_ub(ub_inputs, combine_input + kConfig.get_combine_m_idx(0, token_idx) * kConfig.hidden,
+                                      kConfig.num_topk, kConfig.hidden, kRouteStrideBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                        num_routed = kConfig.num_topk;
+                    } else {
+                        for (uint64_t m = state.active_routed_mask; m != 0; m &= m - 1ull) {
+                            const uint32_t topk_slot_idx = static_cast<uint32_t>(asc_ffz(~m));
+                            copy_gm_to_ub(ub_inputs + num_routed * kConfig.hidden,
+                                          combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden,
+                                          1, kConfig.hidden, kRowBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                            ++num_routed;
+                        }
                     }
                 }
+                if constexpr (kHasSharedExperts) {
+                    copy_gm_to_ub(ub_inputs + num_routed * kConfig.hidden,
+                                  shared_output + static_cast<uint64_t>(token_idx) * kConfig.hidden,
+                                  1, kConfig.hidden, kRowBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                }
+                notify<PIPE_MTE2, PIPE_V>(kReduceFull, 0);
+                wait<PIPE_MTE2, PIPE_V>(kReduceFull, 0);
+                vf_combine_reduce_rms_sentinel_f32<kHasSharedExperts, kCheck512BOnly>(
+                    ub_inputs, ub_sum_f32.ptr(), num_routed, kConfig.hidden, ub_sq_fast.ptr(), ub_sentinel_status);
+                notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
+                notify<PIPE_V, PIPE_S>(kSentinelChecked, 0);
+                wait<PIPE_V, PIPE_S>(kSentinelChecked, 0);
+                sentinel_hit = (reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status)[0] == kCombineSentinelBF16);
             }
-            if constexpr (kHasSharedExperts) {
-                copy_gm_to_ub(ub_inputs + num_routed * kConfig.hidden,
-                              shared_output + static_cast<uint64_t>(token_idx) * kConfig.hidden,
-                              1, kConfig.hidden, kRowBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
-            }
-            notify<PIPE_MTE2, PIPE_V>(kReduceFull, 0);
-            wait<PIPE_MTE2, PIPE_V>(kReduceFull, 0);
-            vf_combine_reduce_rms_sentinel_f32<kHasSharedExperts, kCheck512BOnly>(
-                ub_inputs, ub_sum_f32.ptr(), num_routed, kConfig.hidden, ub_sq_fast.ptr(), ub_sentinel_status);
-            notify<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
-            notify<PIPE_V, PIPE_S>(kSentinelChecked, 0);
-            wait<PIPE_V, PIPE_S>(kSentinelChecked, 0);
-            if (reinterpret_cast<__ubuf__ volatile uint16_t*>(ub_sentinel_status)[0] == kCombineSentinelBF16) {
+            if (sentinel_hit) {
                 state.speculative = 0u;
                 state.token_idx = next_token_idx;
                 return false;
@@ -3376,19 +3564,43 @@ __aicore__ inline void combine_reduce_final(
                                 if (all_arrived) {
                                     constexpr uint64_t kRoutedMask64 = (1ull << kConfig.num_topk) - 1ull;
                                     constexpr uint64_t kRouteStrideBytes = static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes;
-                                    wait<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
-                                    const auto ub_in = ub_reduce_inputs[0].ptr();
-                                    if (valid_routed == kRoutedMask64) {
-                                        copy_gm_to_ub(ub_in, combine_in + kConfig.get_combine_m_idx(0, tok) * kConfig.hidden,
-                                                      kConfig.num_topk, kConfig.hidden, kRouteStrideBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                                    if constexpr (kCanFastRMSNormSentinelHalfDB) {
+                                        constexpr uint32_t kHalfH = kConfig.hidden / 2u;
+                                        constexpr uint64_t kHalfBytes = static_cast<uint64_t>(kHalfH) * sizeof(bfloat16_t);
+                                        constexpr ub_ptr<bfloat16_t> ub_half(kNumCombineInputs, kHalfH, kSentinelHeaderBytes);
+                                        for (uint32_t hs = 0; hs < 2u; ++hs) {
+                                            const uint32_t ch_off = hs * kHalfH;
+                                            wait<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, hs);
+                                            const auto ub_in = ub_half[hs].ptr();
+                                            if (valid_routed == kRoutedMask64) {
+                                                copy_gm_to_ub(ub_in, combine_in + kConfig.get_combine_m_idx(0, tok) * kConfig.hidden + ch_off,
+                                                              kConfig.num_topk, kHalfH, kRouteStrideBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                                            } else {
+                                                uint32_t dst_r = 0;
+                                                for (uint64_t m = valid_routed; m != 0; m &= m - 1ull) {
+                                                    const uint32_t k = static_cast<uint32_t>(asc_ffz(~m));
+                                                    copy_gm_to_ub(ub_in + dst_r * kHalfH,
+                                                                  combine_in + kConfig.get_combine_m_idx(k, tok) * kConfig.hidden + ch_off,
+                                                                  1, kHalfH, kHalfBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                                                    ++dst_r;
+                                                }
+                                            }
+                                        }
                                     } else {
-                                        uint32_t dst_r = 0;
-                                        for (uint64_t m = valid_routed; m != 0; m &= m - 1ull) {
-                                            const uint32_t k = static_cast<uint32_t>(asc_ffz(~m));
-                                            copy_gm_to_ub(ub_in + dst_r * kConfig.hidden,
-                                                          combine_in + kConfig.get_combine_m_idx(k, tok) * kConfig.hidden,
-                                                          1, kConfig.hidden, kRowBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
-                                            ++dst_r;
+                                        wait<PIPE_V, PIPE_MTE2>(kReduceInputsEmpty, 0);
+                                        const auto ub_in = ub_reduce_inputs[0].ptr();
+                                        if (valid_routed == kRoutedMask64) {
+                                            copy_gm_to_ub(ub_in, combine_in + kConfig.get_combine_m_idx(0, tok) * kConfig.hidden,
+                                                          kConfig.num_topk, kConfig.hidden, kRouteStrideBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                                        } else {
+                                            uint32_t dst_r = 0;
+                                            for (uint64_t m = valid_routed; m != 0; m &= m - 1ull) {
+                                                const uint32_t k = static_cast<uint32_t>(asc_ffz(~m));
+                                                copy_gm_to_ub(ub_in + dst_r * kConfig.hidden,
+                                                              combine_in + kConfig.get_combine_m_idx(k, tok) * kConfig.hidden,
+                                                              1, kConfig.hidden, kRowBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                                                ++dst_r;
+                                            }
                                         }
                                     }
                                     reduce.active_routed_mask = valid_routed;
@@ -4477,7 +4689,7 @@ __aicore__ inline int32_t aiv1_poll_epilogue_impl(
     if (epi.phase == BlockPhase::kNone || epi.phase == BlockPhase::kDone) {
         return 0;
     }
-    if constexpr (kLowLatency) {
+    if constexpr (kLowLatency && !kEarlySharedL2) {
         const uint32_t first_wave_target =
             st.metadata_ready ? s4_min(kNumFirstWaveBlocks, st.num_routed_m_blocks) : kNumFirstWaveBlocks;
         const bool shared_l1_needs_credit =
