@@ -47,16 +47,19 @@ if [[ -z "${ASCEND_HOME_PATH:-}" ]] || [[ ! -x "${ASCEND_HOME_PATH}/bin/bisheng"
 fi
 
 # 2. Configure PYTHONPATH: prefer local repo build if present, else reuse container's tilelang
+#    Optional: set DEEP_GEMM_PATH=/path/to/DeepGEMM-Ascend-urma to benchmark against a URMA-enabled DeepGEMM build.
+_EXTRA_PY="${DEEP_GEMM_PATH:+${DEEP_GEMM_PATH}:}"
 if [[ -d "${REPO_ROOT}/build/lib" ]]; then
   mkdir -p "${REPO_ROOT}/build/tvm"
-  export PYTHONPATH="${REPO_ROOT}:${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+  export PYTHONPATH="${_EXTRA_PY}${REPO_ROOT}:${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 else
-  export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+  export PYTHONPATH="${_EXTRA_PY}${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 fi
 
 # 3. Runtime & HCCL safety defaults (never overwrite existing SGLang container settings)
 export TASK_QUEUE_ENABLE="${TASK_QUEUE_ENABLE:-0}"
 export PYTHONUNBUFFERED=1
+export TORCH_CPP_LOG_LEVEL="${TORCH_CPP_LOG_LEVEL:-ERROR}"
 export HCCL_EXEC_TIMEOUT="${HCCL_EXEC_TIMEOUT:-1800}"
 export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-1800}"
 export TILELANG_CACHE_DIR="${TILELANG_CACHE_DIR:-/tmp/tl_ep64_cache}"
@@ -98,14 +101,24 @@ torch = check("torch")
 check("torch_npu")
 dg = check("deep_gemm")
 if dg is not None:
+    import inspect
     has_symm = hasattr(dg, "SymmBuffer") and hasattr(dg, "_C")
     has_mm = hasattr(dg, "fp8_fp4_mega_moe")
+    has_urma = False
+    if has_mm:
+        try:
+            ps = inspect.signature(dg.fp8_fp4_mega_moe).parameters
+            has_urma = any(k in ps for k in ("combine_urma", "use_urma", "enable_urma", "urma", "combine_mode"))
+        except Exception:
+            pass
     try:
         import deep_gemm.testing  # noqa: F401
         has_test = True
     except ImportError:
         has_test = False
-    print(f"         deep_gemm SymmBuffer={has_symm} fp8_fp4_mega_moe={has_mm} testing/msprof={has_test}")
+    print(f"         deep_gemm SymmBuffer={has_symm} fp8_fp4_mega_moe={has_mm} AscendC_URMA={has_urma} testing/msprof={has_test}")
+    if not has_urma:
+        print("         [NOTE] Container deep_gemm is MTE-only; set DEEP_GEMM_PATH=<urma-build> for live URMA AscendC comparison (else auto-compares vs B09 URMA ref 220.83us).")
 tl = check("tilelang")
 if tl is None:
     print("\n[ACTION NEEDED] `tilelang` is not installed/built yet in this container.")
@@ -169,8 +182,13 @@ python3 -u "${SCRIPT_DIR}/bench_ep64_stage4.py" \
 if [[ "${NODE_RANK}" == "0" ]] && [[ -f "${OUT_JSON}" ]]; then
   echo ""
   echo "=== [EP64 SUMMARY] Generating Markdown report -> ${OUT_MD} ==="
+  _PROXY_ARGS=()
+  if [[ -f "${SCRIPT_DIR}/ep64_proxy_baseline_8card.json" ]]; then
+    _PROXY_ARGS=(--proxy-json "${SCRIPT_DIR}/ep64_proxy_baseline_8card.json")
+  fi
   python3 "${SCRIPT_DIR}/calibrate_proxy_from_ep64.py" \
     --ep64-json "${OUT_JSON}" \
+    "${_PROXY_ARGS[@]}" \
     --out-md "${OUT_MD}"
   echo ""
   echo "====================================================================="

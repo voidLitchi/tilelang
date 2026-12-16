@@ -10,6 +10,7 @@ Run across 8 nodes x 8 NPUs (64 ranks total):
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 from pathlib import Path
@@ -125,9 +126,18 @@ def make_ep64_topk(
     if mode == "uniform":
         probs = torch.full((E,), 1.0 / E, dtype=torch.float64, device="cpu")
     elif mode == "skew":
-        # Zipf p=1.1 matching single-node proxy P2_ep64_skew_worst8
-        ranks = torch.arange(1, E + 1, dtype=torch.float64, device="cpu")
-        probs = 1.0 / torch.pow(ranks, 1.1)
+        # DeepGEMM-matched EP64 snake-shuffled skewed popularity (-log u)^0.80 across all 64 ranks
+        # (avoids concentrating all top-9 hot experts onto rank 0; realistic max_expert_tokens ~ 300-400)
+        e_local = E // 64 if E % 64 == 0 else max(1, E // 8)
+        n_ranks = E // e_local
+        u = (torch.arange(E, dtype=torch.float32, device="cpu") + 0.5) / E
+        base_w = (-u.log()).pow(0.80)
+        shared_gen = torch.Generator(device="cpu").manual_seed(26000 + seed_offset)
+        grid = base_w.view(e_local, n_ranks).clone()
+        grid[1::2] = grid[1::2].flip(1)
+        rank_perm = torch.randn((n_ranks,), dtype=torch.float32, device="cpu", generator=shared_gen).argsort()
+        rank_drift = torch.randn((n_ranks, 1), dtype=torch.float32, device="cpu", generator=shared_gen).mul(0.15).exp()
+        probs = (grid.t()[rank_perm] * rank_drift).reshape(E).to(torch.float64)
         probs = probs / probs.sum()
     else:
         raise ValueError(f"Unknown routing mode: {mode}")
@@ -327,15 +337,49 @@ def worker(local_rank: int, args):
     if rank == 0:
         print(f"[EP64] Compiled/loaded {len(specs)} TileLang variants across 8 nodes in {time.time() - t_c0:.2f}s", flush=True)
 
+    # Detect whether installed deep_gemm supports URMA Combine in fp8_fp4_mega_moe / SymmBuffer
+    ac_urma_kwargs: dict = {}
+    ac_urma_supported = False
+    if run_ascendc:
+        try:
+            sig_params = inspect.signature(deep_gemm.fp8_fp4_mega_moe).parameters
+            for k_u in ("combine_urma", "use_urma", "enable_urma", "urma"):
+                if k_u in sig_params:
+                    ac_urma_kwargs[k_u] = True
+                    ac_urma_supported = True
+                    break
+            if not ac_urma_supported and "combine_mode" in sig_params:
+                ac_urma_kwargs["combine_mode"] = "urma"
+                ac_urma_supported = True
+        except Exception:
+            pass
+    # Also check SymmBuffer / raw_handle for explicit URMA initialization hooks in newer deep_gemm builds
+    ac_sb_urma_kwargs: dict = {}
+    try:
+        sb_params = inspect.signature(deep_gemm.SymmBuffer.__init__).parameters
+        for k_u in ("combine_urma", "use_urma", "enable_urma", "urma"):
+            if k_u in sb_params:
+                ac_sb_urma_kwargs[k_u] = True
+                ac_urma_supported = True
+                break
+    except Exception:
+        pass
+    ascendc_combine_mode = "URMA" if ac_urma_supported else ("SKIPPED" if not run_ascendc else "MTE")
+
     # Allocate ONE shared SymmBuffer base and ONE 2-lane UrmaChannelManager for the entire run
     comm_name = group._get_backend(torch.device("npu")).get_hccl_comm_name(rank)
     raw_handle = deep_gemm._C.SymmBuffer(rank, num_ranks, comm_name, req_bytes)
+    if ac_urma_supported and hasattr(raw_handle, "init_urma"):
+        try:
+            raw_handle.init_urma(32)
+        except Exception:
+            pass
     torch.npu.synchronize()
     dist.barrier(group)
     sb_base = SimpleNamespace(group=group, handle=raw_handle, buffer=raw_handle.buffer)
     # Create the largest-capacity SymmBuffer view FIRST so C++ SymmBuffer latches max progress_blocks!
-    sb192 = deep_gemm.SymmBuffer(group, E, 192, K, H, I, num_shared_experts=SH, base=sb_base) if args.include_t192 else None
-    sb96 = deep_gemm.SymmBuffer(group, E, 96, K, H, I, num_shared_experts=SH, base=sb_base)
+    sb192 = deep_gemm.SymmBuffer(group, E, 192, K, H, I, num_shared_experts=SH, base=sb_base, **ac_sb_urma_kwargs) if args.include_t192 else None
+    sb96 = deep_gemm.SymmBuffer(group, E, 96, K, H, I, num_shared_experts=SH, base=sb_base, **ac_sb_urma_kwargs)
 
     buf_u8 = raw_handle.buffer.view(torch.uint8)
     peer_offsets = torch.tensor(
@@ -354,9 +398,16 @@ def worker(local_rank: int, args):
     dist.barrier(group)
     if rank == 0:
         print(
-            f"[EP64] SymmBuffer ({req_bytes:,} B) + 2-lane UrmaChannelManager ready (ws96={lay96.num_aligned_bytes:,} B)",
+            f"[EP64] SymmBuffer ({req_bytes:,} B) + 2-lane UrmaChannelManager ready (ws96={lay96.num_aligned_bytes:,} B) | AscendC deep_gemm mode={ascendc_combine_mode}",
             flush=True,
         )
+        if ascendc_combine_mode == "MTE":
+            print(
+                "[EP64] NOTE: Installed deep_gemm has no URMA Combine API (running MTE-only). "
+                "For 1:1 URMA-vs-URMA comparison, set DEEP_GEMM_PATH to a URMA-enabled DeepGEMM-Ascend build, "
+                "or compare TL_URMA_Sentinel against the frozen B09 URMA AscendC reference (220.83 us max / 212.07 us mean).",
+                flush=True,
+            )
 
     results: dict = {
         "meta": {
@@ -371,6 +422,16 @@ def worker(local_rank: int, args):
             "SH": SH,
             "ws96_bytes": lay96.num_aligned_bytes,
             "master_addr": args.master_addr,
+            "ascendc_combine_mode": ascendc_combine_mode,
+            "ascendc_urma_ref_t96": {
+                "source": "B09 64-card DeepGEMM-Ascend URMA (Private-ascend README)",
+                "max_us": 220.83,
+                "mean_us": 212.07,
+                "min_us": 204.14,
+                "r0_aic_mad": 73.94,
+                "r0_aiv_vec": 31.10,
+                "r0_aiv_mte3": 30.53,
+            },
         },
         "cases": {},
         "traces": {},
@@ -481,10 +542,13 @@ def worker(local_rank: int, args):
 
         trace_raw = None
         if trace_off:
-            # Capture one clean run after warmup
-            buf_u8[trace_off : trace_off + 4096].zero_()
+            # Run 3 back-to-back launches on the same stream (zero host barrier between iter 1->2->3)
+            # so iter 3 hardware-aligns across all 64 ranks without host dist.barrier launch skew.
             torch.npu.synchronize()
             dist.barrier(group)
+            launch(y_tmp)
+            launch(y_tmp)
+            buf_u8[trace_off : trace_off + 4096].zero_()
             launch(y_tmp)
             torch.npu.synchronize()
             dist.barrier(group)
@@ -520,6 +584,7 @@ def worker(local_rank: int, args):
                 shared_l1_weights=sh1_ac, shared_l2_weights=sh2_ac,
                 cumulative_local_expert_recv_stats=cum_ac,
                 activation_clamp=CLAMP, rms_weight=rms_w, rms_eps=EPS, low_latency=True,
+                **ac_urma_kwargs,
             )
 
         for _ in range(3):
@@ -597,7 +662,18 @@ def worker(local_rank: int, args):
         print(f"  TL MTE+Sent  : max={prof_msent['max_us']:.2f} mean={prof_msent['mean_us']:.2f} min={prof_msent['min_us']:.2f} us | det={det_ms} neq_vs_urma={neq_urma_msent}", flush=True)
         print(f"  TL MTE NoSent: max={prof_mnos['max_us']:.2f} mean={prof_mnos['mean_us']:.2f} min={prof_mnos['min_us']:.2f} us | det={det_mn} neq_vs_urma={neq_urma_mnos}", flush=True)
         if run_ascendc and prof_ac96["max_us"] > 0:
-            print(f"  AscendC DG   : max={prof_ac96['max_us']:.2f} mean={prof_ac96['mean_us']:.2f} min={prof_ac96['min_us']:.2f} us | neq_vs_tl_urma={neq_urma_ac} | TL_URMA/AC={prof_urma['max_us']/prof_ac96['max_us']:.4f}x | mad={prof_ac96['r0_aic_mad']}%", flush=True)
+            print(
+                f"  AscendC ({ascendc_combine_mode:<4s}): max={prof_ac96['max_us']:.2f} mean={prof_ac96['mean_us']:.2f} min={prof_ac96['min_us']:.2f} us | "
+                f"neq_vs_tl_urma={neq_urma_ac} | TL_URMA/AC={prof_urma['max_us']/prof_ac96['max_us']:.4f}x | mad={prof_ac96['r0_aic_mad']}%",
+                flush=True,
+            )
+            if ascendc_combine_mode == "MTE":
+                ref_u = results["meta"]["ascendc_urma_ref_t96"]
+                print(
+                    f"  [1:1 Compare] MTE-vs-MTE: TL_MTE_NoSent/AC_MTE = {prof_mnos['max_us']/prof_ac96['max_us']:.4f}x ({prof_mnos['max_us']-prof_ac96['max_us']:+.2f} us) | "
+                    f"URMA-vs-URMA_Ref(220.83): TL_URMA/AC_URMA_Ref = {prof_urma['max_us']/ref_u['max_us']:.4f}x ({prof_urma['max_us']-ref_u['max_us']:+.2f} us)",
+                    flush=True,
+                )
         else:
             print("  AscendC DG   : SKIPPED", flush=True)
 
@@ -723,9 +799,11 @@ def worker(local_rank: int, args):
             t8_v = tr_raw[:, 8].cpu().to(torch.int64)
             raw_cyc = float((t8_v[t8_v > 0].max() - t0_v[t0_v > 0].min()).item())
             est_mhz = raw_cyc / max(ref_r0_us, 1.0)
-            # Snap to 50.0 if within 15%, else keep empirical est_mhz (e.g., 1650 MHz core cycle counter!)
-            if 40.0 <= est_mhz <= 60.0:
+            # Snap to 50.0 or 1000.0 MHz if within 12%, else keep empirical est_mhz
+            if 44.0 <= est_mhz <= 56.0:
                 sys_freq_mhz = 50.0
+            elif 880.0 <= est_mhz <= 1120.0:
+                sys_freq_mhz = 1000.0
             else:
                 # Broadcast rank 0's empirical MHz across all ranks
                 ft = torch.tensor([est_mhz], dtype=torch.float64, device="npu")

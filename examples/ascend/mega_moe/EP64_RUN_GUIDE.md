@@ -85,7 +85,11 @@ NODE_RANK=7 MASTER_ADDR=<Node0_IP> bash examples/ascend/mega_moe/run_ep64_node.s
      ```
 2. **多網卡環境 HCCL 建鏈卡住或超時**：
    - 直接沿用你拉起多機 SGLang 時的網卡環境變數（例如 `HCCL_SOCKET_IFNAME`、`GLOO_SOCKET_IFNAME`、`HCCL_IF_IP`），本腳本不會覆蓋任何已設定的 HCCL 變數。
-3. **只想跑快一點（跳過 `T=192` 或跳過 AscendC 對比）**：
+3. **與 URMA 版 AscendC (`deep_gemm`) 做 1:1 公平對比**：
+   - 腳本啟動時會自動偵測容器內 `deep_gemm` 是否支援 URMA Combine（`--check` 亦會印出 `AscendC_URMA=True/False`）。
+   - 若環境另有新版 URMA `DeepGEMM-Ascend`，只要在啟動命令前加上 `DEEP_GEMM_PATH=/path/to/DeepGEMM-Ascend-urma`，腳本就會自動載入並以 **URMA-vs-URMA** 同場對標。
+   - 若容器內僅有 MTE 版 `deep_gemm`，腳本與 `ep64_summary.md` 會明確標註 `AscendC_DeepGEMM (MTE)`，並同時輸出 **同路徑 MTE-vs-MTE** 與 **URMA-vs-URMA（對標 B09 URMA AscendC 基線 `220.83 us max / 212.07 us mean`）** 兩組對照，避免跨通信模式誤判。
+4. **只想跑快一點（跳過 `T=192` 或跳過 AscendC 對比）**：
    - 傳入 `EXTRA_ARGS="--no-t192"`（或 `--skip-ascendc`）即可。
-4. **若希望先離線編譯好 9 個 kernel 再佔卡跑（減少 8 機同步等待 ~60 秒）**：
+5. **若希望先離線編譯好 9 個 kernel 再佔卡跑（減少 8 機同步等待 ~60 秒）**：
    - 在各節點先執行 `bash examples/ascend/mega_moe/run_ep64_node.sh --precompile`，再執行第 3 步。

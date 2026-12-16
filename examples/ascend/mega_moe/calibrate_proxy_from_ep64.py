@@ -30,19 +30,36 @@ def main():
 
     lines = ["# Real 64-Card EP64 Calibration & Benchmark Summary", ""]
     m = ep64.get("meta", {})
-    lines.append(f"- Cluster: `{m.get('num_nodes')}x{m.get('local_world_size')} = {m.get('num_ranks')} ranks`, `E={m.get('E')}` (`E_local={m.get('E_local')}`), `H={m.get('H')}`, `I={m.get('I')}`, `K={m.get('K')}`, `SH={m.get('SH')}`, `ws96={m.get('ws96_bytes'):,} B`, trace clock=`{m.get('sys_counter_freq_mhz', 50.0)} MHz`.")
+    ac_mode = m.get("ascendc_combine_mode", "MTE")
+    ac_urma_ref = m.get("ascendc_urma_ref_t96") or {"max_us": 220.83, "mean_us": 212.07, "min_us": 204.14, "r0_aic_mad": 73.94}
+    lines.append(
+        f"- Cluster: `{m.get('num_nodes')}x{m.get('local_world_size')} = {m.get('num_ranks')} ranks`, "
+        f"`E={m.get('E')}` (`E_local={m.get('E_local')}`), `H={m.get('H')}`, `I={m.get('I')}`, `K={m.get('K')}`, `SH={m.get('SH')}`, "
+        f"`ws96={m.get('ws96_bytes'):,} B`, trace clock=`{m.get('sys_counter_freq_mhz', 1000.0)} MHz`, "
+        f"container `deep_gemm` mode=`{ac_mode}`."
+    )
     lines.append("")
 
-    # Table 1: Primary T=96 variants
+    # Table 1: Primary T=96 variants (including GLM soft_clamp, SGLang+GLM, and 1:1 URMA AscendC comparison)
     c96 = ep64["cases"].get("T96_uniform", {})
     if c96:
-        lines.append("## 1. Primary Spec `T=96` (Uniform) — TileLang vs AscendC")
-        lines.append("| Mode | 64-Card Max (us) | Mean (us) | Min (us) | Spread (us) | R0 `aic_mad` | Accuracy / Determinism |")
-        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :--- |")
-        for k in ["TL_URMA_Sentinel", "TL_MTE_Sentinel", "TL_MTE_NoSentinel", "AscendC_DeepGEMM"]:
-            if k not in c96:
+        lines.append("## 1. Primary Spec `T=96` (Uniform) — TileLang URMA vs AscendC")
+        lines.append("| Mode | 64-Card Max (us) | Mean (us) | Min (us) | Spread (us) | R0 `aic_mad` | R0 `aiv_vec` | vs URMA AscendC | Accuracy / Determinism |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
+        live_ac_max = c96.get("AscendC_DeepGEMM", {}).get("max_us", 0.0)
+        urma_ref_max = live_ac_max if (ac_mode == "URMA" and live_ac_max > 0) else ac_urma_ref["max_us"]
+        urma_ref_label = "live" if (ac_mode == "URMA" and live_ac_max > 0) else "ref"
+        rows_t1 = [
+            ("`TL_URMA_Sentinel`", c96.get("TL_URMA_Sentinel")),
+            ("`TL_URMA_GLM_soft_clamp`", ep64["cases"].get("T96_uniform_GLM_soft_clamp")),
+            ("`TL_URMA_SGLang_GLM`", ep64["cases"].get("T96_uniform_SGLang_GLM")),
+            ("`TL_MTE_Sentinel`", c96.get("TL_MTE_Sentinel")),
+            ("`TL_MTE_NoSentinel`", c96.get("TL_MTE_NoSentinel")),
+            (f"`AscendC_DeepGEMM ({ac_mode})`", c96.get("AscendC_DeepGEMM")),
+        ]
+        for label, d in rows_t1:
+            if not d or d.get("skipped"):
                 continue
-            d = c96[k]
             acc = []
             if "det_neq_4runs" in d:
                 acc.append(f"det4={d['det_neq_4runs']}")
@@ -54,10 +71,19 @@ def main():
                 acc.append(f"neq_vs_tl={d['neq_vs_tl_urma']}")
             if "cos_fp32" in d:
                 acc.append(f"cos={d['cos_fp32']}")
+            if "masked_cos_fp32" in d:
+                acc.append(f"masked_cos={d['masked_cos_fp32']}")
             if "urma_rows" in d and d["urma_rows"]:
                 acc.append(f"urma_rows={d['urma_rows']:,}")
+            vs_str = f"`{d['max_us']/urma_ref_max:.4f}x` ({d['max_us']-urma_ref_max:+.2f}us, {urma_ref_label})" if urma_ref_max > 0 else "—"
             lines.append(
-                f"| `{k}` | **{d['max_us']:.2f}** | {d['mean_us']:.2f} | {d['min_us']:.2f} | {d['spread_us']:.2f} | {d['r0_aic_mad']:.1f}% | {', '.join(acc)} |"
+                f"| {label} | **{d['max_us']:.2f}** | {d['mean_us']:.2f} | {d['min_us']:.2f} | {d['spread_us']:.2f} | "
+                f"{d.get('r0_aic_mad', 0.0):.1f}% | {d.get('r0_aiv_vec', 0.0):.1f}% | {vs_str} | {', '.join(acc)} |"
+            )
+        if ac_mode != "URMA":
+            lines.append(
+                f"| `AscendC_URMA_Ref (B09)` | **{ac_urma_ref['max_us']:.2f}** | {ac_urma_ref['mean_us']:.2f} | {ac_urma_ref['min_us']:.2f} | "
+                f"{ac_urma_ref['max_us']-ac_urma_ref['min_us']:.2f} | {ac_urma_ref['r0_aic_mad']:.1f}% | {ac_urma_ref.get('r0_aiv_vec', 31.1):.1f}% | `1.0000x` (ref) | B09 URMA AscendC baseline |"
             )
         lines.append("")
 
@@ -67,8 +93,8 @@ def main():
         for r in (proxy.get("records") or proxy.get("results") or []):
             proxy_map[r.get("tag", "")] = r
 
-    lines.append("## 2. EP64 Shape Sweep vs Single-Node 8-Card Proxy")
-    lines.append("| Case | EP64 TL URMA Max (us) | EP64 AscendC Max (us) | TL/AC | `neq` | 8-Card Proxy TL (us) | Empirical Inter-Node Delta (us) |")
+    lines.append(f"## 2. EP64 Shape Sweep vs Single-Node 8-Card Proxy (Container AscendC mode: `{ac_mode}`)")
+    lines.append(f"| Case | EP64 TL URMA Max (us) | EP64 AscendC ({ac_mode}) Max (us) | TL/AC | `neq` | 8-Card Proxy TL (us) | Empirical Inter-Node Delta (us) |")
     lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
     tag_pairs = [
         ("T4_uniform", "G1_ep64_B4_s1"),
