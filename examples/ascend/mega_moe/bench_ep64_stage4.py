@@ -195,6 +195,7 @@ def decode_trace_stages(trace_u64: torch.Tensor, freq_mhz: float) -> dict[str, f
         return int((a[m] - b[m]).max().item()) if m.any() else 0
 
     t_meta = rel_max(1)
+    t_aiv1_init = rel_max(9)
     t_first_wave = rel_diff_max(6, 5)
     t_aic_done = rel_max(7)
     t_aiv0_end_w = rel_max(2)
@@ -207,6 +208,7 @@ def decode_trace_stages(trace_u64: torch.Tensor, freq_mhz: float) -> dict[str, f
     scale = 1.0 / freq_mhz  # cycles -> us
     return {
         "T_meta_us": round(t_meta * scale, 3),
+        "T_aiv1_init_us": round(t_aiv1_init * scale, 3),
         "T_first_wave_wait_us": round(t_first_wave * scale, 3),
         "T_compute_main_us": round(max(t_aic_done - t_meta, 0) * scale, 3),
         "T_aiv0_weights_us": round(max(t_aiv0_end_w - t_meta, 0) * scale, 3),
@@ -285,34 +287,40 @@ def worker(local_rank: int, args):
         + 1.0
     ).contiguous()
 
-    # Compute workspace sizes for cap=96 (+trace) and cap=192
-    lay96 = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I)
-    lay192 = Stage4WorkspaceLayout(num_ranks, E, SH, 192, K, H, I)
+    # Compute workspace sizes for cap=96 (+trace) and cap=192 (both standard and Dispatch URMA)
+    lay96 = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I, dispatch_urma=False)
+    lay96_du = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I, dispatch_urma=True)
+    lay192 = Stage4WorkspaceLayout(num_ranks, E, SH, 192, K, H, I, dispatch_urma=False)
+    lay192_du = Stage4WorkspaceLayout(num_ranks, E, SH, 192, K, H, I, dispatch_urma=True)
     trace_off96 = lay96.num_aligned_bytes
+    trace_off96_du = lay96_du.num_aligned_bytes
     max_cap = 192 if args.include_t192 else 96
     ac_bytes_max = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
         num_ranks, E, max_cap, K, H, I, "fp8xfp4", "swiglu", SH
     )[0]
-    tl_bytes_max = (lay192.num_aligned_bytes if args.include_t192 else lay96.num_aligned_bytes) + 4096
+    tl_bytes_max = (lay192_du.num_aligned_bytes if args.include_t192 else lay96_du.num_aligned_bytes) + 4096
     req_bytes = max(ac_bytes_max, tl_bytes_max)
 
     # Compile all TileLang kernels on local_rank == 0 of each node in parallel (local RAM tmpfs cache!)
     specs = [
-        ("urma_sent_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=0)),
-        ("urma_sent_96_rb",  dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=True,  trace_offset_bytes=0)),
-        ("mte_sent_96",      dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=0)),
-        ("mte_nosent_96",    dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=0)),
-        ("urma_sc_96",       dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=0)),
-        ("urma_sglang_96",   dict(cap=96,  has_rms_norm=False, low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=POST_SCALE, early_shared_l2=False, trace_offset_bytes=0)),
-        ("urma_sglang_96_rb",dict(cap=96,  has_rms_norm=False, low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=POST_SCALE, early_shared_l2=True,  trace_offset_bytes=0)),
-        ("tr_urma_96",       dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=trace_off96)),
-        ("tr_urma_96_rb",    dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=True,  trace_offset_bytes=trace_off96)),
-        ("tr_mte_sent_96",   dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=trace_off96)),
-        ("tr_mte_nos_96",    dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=trace_off96)),
+        ("urma_sent_96",      dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=0)),
+        ("urma_du_96",        dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  dispatch_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=0)),
+        ("mte_sent_96",       dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=0)),
+        ("mte_nosent_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, dispatch_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=0)),
+        ("urma_sc_96",        dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=0)),
+        ("urma_sglang_96",    dict(cap=96,  has_rms_norm=False, low_latency=True, combine_urma=True,  dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=POST_SCALE, early_shared_l2=False, trace_offset_bytes=0)),
+        ("urma_sglang_96_du", dict(cap=96,  has_rms_norm=False, low_latency=True, combine_urma=True,  dispatch_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=POST_SCALE, early_shared_l2=False, trace_offset_bytes=0)),
+        ("tr_urma_96",        dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=trace_off96)),
+        ("tr_urma_du_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  dispatch_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=trace_off96_du)),
+        ("tr_mte_sent_96",    dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=trace_off96)),
+        ("tr_mte_nos_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, dispatch_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None,       early_shared_l2=False, trace_offset_bytes=trace_off96)),
     ]
     if args.include_t192:
         specs.append(
-            ("urma_sent_192", dict(cap=192, has_rms_norm=True, low_latency=True, combine_urma=True, use_sentinel_combine=True, soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0))
+            ("urma_sent_192", dict(cap=192, has_rms_norm=True, low_latency=True, combine_urma=True, dispatch_urma=False, use_sentinel_combine=True, soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0))
+        )
+        specs.append(
+            ("urma_du_192", dict(cap=192, has_rms_norm=True, low_latency=True, combine_urma=True, dispatch_urma=True, use_sentinel_combine=True, soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0))
         )
 
     kernels = {}
@@ -401,7 +409,7 @@ def worker(local_rank: int, args):
     dist.barrier(group)
     if rank == 0:
         print(
-            f"[EP64] SymmBuffer ({req_bytes:,} B) + 2-lane UrmaChannelManager ready (ws96={lay96.num_aligned_bytes:,} B) | AscendC deep_gemm mode={ascendc_combine_mode}",
+            f"[EP64] SymmBuffer ({req_bytes:,} B) + 2-lane UrmaChannelManager ready (ws96={lay96.num_aligned_bytes:,} B, ws96_du={lay96_du.num_aligned_bytes:,} B) | AscendC deep_gemm mode={ascendc_combine_mode}",
             flush=True,
         )
         if ascendc_combine_mode == "MTE":
@@ -424,6 +432,7 @@ def worker(local_rank: int, args):
             "K": K,
             "SH": SH,
             "ws96_bytes": lay96.num_aligned_bytes,
+            "ws96_du_bytes": lay96_du.num_aligned_bytes,
             "master_addr": args.master_addr,
             "ascendc_combine_mode": ascendc_combine_mode,
             "ascendc_urma_ref_t96": {
@@ -627,14 +636,14 @@ def worker(local_rank: int, args):
     x96, x96_sf = make_npu_fp8((96, H), 42000 + rank)
     idx96_u, w96_u = make_ep64_topk(96, K, E, rank, "uniform", seed_offset=0)
 
-    # 1a. TileLang URMA + Sentinel (Route A default) & Route B (Early Shared L2)
+    # 1a. TileLang URMA + Sentinel (Round 3 baseline) & Packed Single-WQE Dispatch URMA
     y_urma, det_u, nan_u, urma_rows_u, prof_urma, _ = run_tl(
         "urma_sent_96", 96, x96, x96_sf, idx96_u, w96_u, is_urma=True, use_sentinel=True, det_runs=3
     )
-    y_urma_rb, det_urb, nan_urb, urma_rows_urb, prof_urma_rb, _ = run_tl(
-        "urma_sent_96_rb", 96, x96, x96_sf, idx96_u, w96_u, is_urma=True, use_sentinel=True, det_runs=2
+    y_urma_du, det_udu, nan_udu, urma_rows_udu, prof_urma_du, _ = run_tl(
+        "urma_du_96", 96, x96, x96_sf, idx96_u, w96_u, is_urma=True, use_sentinel=True, det_runs=5
     )
-    neq_urma_rb = int(sum_all(float((y_urma.view(torch.int16) != y_urma_rb.view(torch.int16)).sum().item()), group))
+    neq_urma_du = int(sum_all(float((y_urma.view(torch.int16) != y_urma_du.view(torch.int16)).sum().item()), group))
     # 1b. TileLang MTE + Sentinel
     y_msent, det_ms, nan_ms, _, prof_msent, _ = run_tl(
         "mte_sent_96", 96, x96, x96_sf, idx96_u, w96_u, is_urma=False, use_sentinel=True, det_runs=2
@@ -659,7 +668,7 @@ def worker(local_rank: int, args):
     # Note: asc_get_system_cycle() uses the fixed system counter (50 MHz on Ascend950 -> verify via ratio vs msprof!)
     results["cases"]["T96_uniform"] = {
         "TL_URMA_Sentinel": {**prof_urma, "det_neq_4runs": det_u, "nan": nan_u, "urma_rows": urma_rows_u, "cos_fp32": round(cos_u, 6), "rel_l2_fp32": rel_u, "max_abs_fp32": round(max_u, 5)},
-        "TL_URMA_Sentinel_RouteB": {**prof_urma_rb, "det_neq": det_urb, "nan": nan_urb, "urma_rows": urma_rows_urb, "neq_vs_urma": neq_urma_rb},
+        "TL_URMA_DispURMA": {**prof_urma_du, "det_neq_6runs": det_udu, "nan": nan_udu, "urma_rows": urma_rows_udu, "neq_vs_base": neq_urma_du},
         "TL_MTE_Sentinel": {**prof_msent, "det_neq": det_ms, "nan": nan_ms, "neq_vs_urma": neq_urma_msent},
         "TL_MTE_NoSentinel": {**prof_mnos, "det_neq": det_mn, "nan": nan_mn, "neq_vs_urma": neq_urma_mnos},
         "AscendC_DeepGEMM": {**prof_ac96, "neq_vs_tl_urma": neq_urma_ac},
@@ -667,7 +676,7 @@ def worker(local_rank: int, args):
     if rank == 0:
         print("\n=== [PART 1] Primary EP64 T=96 Uniform (E=576, K=8, H=7168, I=3072, SH=1) ===", flush=True)
         print(f"  TL URMA+Sent : max={prof_urma['max_us']:.2f} mean={prof_urma['mean_us']:.2f} min={prof_urma['min_us']:.2f} us | det4={det_u} nan={nan_u} urma_rows={urma_rows_u} | fp32 cos={cos_u:.6f} rel_l2={rel_u:.4e} | mad={prof_urma['r0_aic_mad']}%", flush=True)
-        print(f"  TL RouteB(SH2): max={prof_urma_rb['max_us']:.2f} mean={prof_urma_rb['mean_us']:.2f} min={prof_urma_rb['min_us']:.2f} us | det={det_urb} nan={nan_urb} neq_vs_A={neq_urma_rb} | mad={prof_urma_rb['r0_aic_mad']}%", flush=True)
+        print(f"  TL DispURMA  : max={prof_urma_du['max_us']:.2f} mean={prof_urma_du['mean_us']:.2f} min={prof_urma_du['min_us']:.2f} us | det6={det_udu} nan={nan_udu} neq_vs_base={neq_urma_du} urma_rows={urma_rows_udu} | delta={prof_urma_du['max_us']-prof_urma['max_us']:+.2f} us | mad={prof_urma_du['r0_aic_mad']}%", flush=True)
         print(f"  TL MTE+Sent  : max={prof_msent['max_us']:.2f} mean={prof_msent['mean_us']:.2f} min={prof_msent['min_us']:.2f} us | det={det_ms} neq_vs_urma={neq_urma_msent}", flush=True)
         print(f"  TL MTE NoSent: max={prof_mnos['max_us']:.2f} mean={prof_mnos['mean_us']:.2f} min={prof_mnos['min_us']:.2f} us | det={det_mn} neq_vs_urma={neq_urma_mnos}", flush=True)
         if run_ascendc and prof_ac96["max_us"] > 0:
@@ -728,17 +737,22 @@ def worker(local_rank: int, args):
         "cos_fp32": round(cos_sg, 6), "rel_l2_fp32": rel_sg,
         "masked_det_neq": det_sgm, "masked_nan": nan_sgm, "masked_cos_fp32": round(cos_sgm, 6), "masked_rel_l2_fp32": rel_sgm,
     }
-    y_sg_rb, det_sgrb, nan_sgrb, urma_sgrb, prof_sg_rb, _ = run_tl(
-        "urma_sglang_96_rb", 96, x96, x96_sf, idx96_u, w96_u, is_urma=True, use_sentinel=True, det_runs=2
+    y_sg_du, det_sgdu, nan_sgdu, urma_sgdu, prof_sg_du, _ = run_tl(
+        "urma_sglang_96_du", 96, x96, x96_sf, idx96_u, w96_u, is_urma=True, use_sentinel=True, det_runs=4
     )
-    neq_sg_rb = int(sum_all(float((y_sg.view(torch.int16) != y_sg_rb.view(torch.int16)).sum().item()), group))
-    results["cases"]["T96_uniform_SGLang_GLM_RouteB"] = {
-        **prof_sg_rb, "det_neq": det_sgrb, "nan": nan_sgrb, "urma_rows": urma_sgrb, "neq_vs_urma": neq_sg_rb,
+    neq_sg_du = int(sum_all(float((y_sg.view(torch.int16) != y_sg_du.view(torch.int16)).sum().item()), group))
+    y_sgm_du, det_sgmdu, nan_sgmdu, urma_sgmdu, _, _ = run_tl(
+        "urma_sglang_96_du", 96, x96, x96_sf, idx96_m, w96_u, is_urma=True, use_sentinel=True, det_runs=3, do_bench=False
+    )
+    neq_sgm_du = int(sum_all(float((y_sgm.view(torch.int16) != y_sgm_du.view(torch.int16)).sum().item()), group))
+    results["cases"]["T96_uniform_SGLang_GLM_DispURMA"] = {
+        **prof_sg_du, "det_neq": det_sgdu, "nan": nan_sgdu, "urma_rows": urma_sgdu, "neq_vs_base": neq_sg_du,
+        "masked_det_neq": det_sgmdu, "masked_nan": nan_sgmdu, "masked_neq_vs_base": neq_sgm_du, "masked_urma_rows": urma_sgmdu,
     }
     if rank == 0:
         print(f"  TL URMA GLM soft_clamp: max={prof_sc['max_us']:.2f} mean={prof_sc['mean_us']:.2f} us | det={det_sc} nan={nan_sc} | cos={cos_sc:.6f} rel_l2={rel_sc:.4e}", flush=True)
         print(f"  TL URMA SGLang+GLM    : max={prof_sg['max_us']:.2f} mean={prof_sg['mean_us']:.2f} us | det={det_sg} nan={nan_sg} cos={cos_sg:.6f} | masked(-1): det={det_sgm} cos={cos_sgm:.6f}", flush=True)
-        print(f"  TL SGLang+GLM RouteB  : max={prof_sg_rb['max_us']:.2f} mean={prof_sg_rb['mean_us']:.2f} us | det={det_sgrb} nan={nan_sgrb} neq_vs_A={neq_sg_rb}", flush=True)
+        print(f"  TL SGLang+GLM DispURMA: max={prof_sg_du['max_us']:.2f} mean={prof_sg_du['mean_us']:.2f} us | det={det_sgdu} nan={nan_sgdu} neq_vs_base={neq_sg_du} delta={prof_sg_du['max_us']-prof_sg['max_us']:+.2f} us | masked(-1): det={det_sgmdu} neq={neq_sgm_du}", flush=True)
 
     # ==================================================================
     # PART 2: Skew Stress (T=96 Zipf p=1.1) & Generalized Shapes (T=4,16,24,192)
@@ -753,58 +767,68 @@ def worker(local_rank: int, args):
     y_sk_u, det_sku, nan_sku, urma_sku, prof_sk_u, _ = run_tl(
         "urma_sent_96", 96, x96, x96_sf, idx96_s, w96_s, is_urma=True, use_sentinel=True, det_runs=2
     )
-    y_sk_rb, det_skrb, nan_skrb, urma_skrb, prof_sk_rb, _ = run_tl(
-        "urma_sent_96_rb", 96, x96, x96_sf, idx96_s, w96_s, is_urma=True, use_sentinel=True, det_runs=1
+    y_sk_du, det_skdu, nan_skdu, urma_skdu, prof_sk_du, _ = run_tl(
+        "urma_du_96", 96, x96, x96_sf, idx96_s, w96_s, is_urma=True, use_sentinel=True, det_runs=4
     )
-    neq_sk_rb = int(sum_all(float((y_sk_u.view(torch.int16) != y_sk_rb.view(torch.int16)).sum().item()), group))
+    neq_sk_du = int(sum_all(float((y_sk_u.view(torch.int16) != y_sk_du.view(torch.int16)).sum().item()), group))
     y_sk_ac, prof_sk_ac = run_ac(sb96, 96, x96, x96_sf, idx96_s, w96_s)
     neq_sk = int(sum_all(float((y_sk_u.view(torch.int16) != y_sk_ac.view(torch.int16)).sum().item()), group)) if y_sk_ac is not None else -1
     results["cases"]["T96_skew_p1.1"] = {
         "max_expert_tokens": max_exp_toks,
         "p95_expert_tokens": p95_exp_toks,
         "TL_URMA_Sentinel": {**prof_sk_u, "det_neq": det_sku, "nan": nan_sku, "urma_rows": urma_sku},
-        "TL_URMA_Sentinel_RouteB": {**prof_sk_rb, "det_neq": det_skrb, "nan": nan_skrb, "urma_rows": urma_skrb, "neq_vs_urma": neq_sk_rb},
+        "TL_URMA_DispURMA": {**prof_sk_du, "det_neq": det_skdu, "nan": nan_skdu, "urma_rows": urma_skdu, "neq_vs_base": neq_sk_du},
         "AscendC_DeepGEMM": {**prof_sk_ac, "neq_vs_tl_urma": neq_sk},
     }
     if rank == 0:
         print(f"\n=== [PART 2] Skew & Generalized EP64 Shapes ===", flush=True)
         ac_sk_str = f"AC={prof_sk_ac['max_us']:.2f} (mean {prof_sk_ac['mean_us']:.2f}) | TL/AC={prof_sk_u['max_us']/prof_sk_ac['max_us']:.4f}x | neq={neq_sk}" if (run_ascendc and prof_sk_ac["max_us"] > 0) else "AC=SKIPPED"
-        print(f"  T=96  skew(p1.1, max_e={max_exp_toks}): TL_URMA={prof_sk_u['max_us']:.2f} (mean {prof_sk_u['mean_us']:.2f}) | RouteB={prof_sk_rb['max_us']:.2f} (neqA={neq_sk_rb}) | {ac_sk_str}", flush=True)
+        print(f"  T=96  skew(p1.1, max_e={max_exp_toks}): TL_URMA={prof_sk_u['max_us']:.2f} (mean {prof_sk_u['mean_us']:.2f}) | DispURMA={prof_sk_du['max_us']:.2f} (delta={prof_sk_du['max_us']-prof_sk_u['max_us']:+.2f}, det={det_skdu}, neq={neq_sk_du}) | {ac_sk_str}", flush=True)
 
-    for T_g, kname_g, sb_g in [(4, "urma_sent_96", sb96), (16, "urma_sent_96", sb96), (24, "urma_sent_96", sb96)] + (
-        [(192, "urma_sent_192", sb192)] if args.include_t192 else []
-    ):
+    for T_g, kname_g, kname_du, sb_g in [
+        (4, "urma_sent_96", "urma_du_96", sb96),
+        (16, "urma_sent_96", "urma_du_96", sb96),
+        (24, "urma_sent_96", "urma_du_96", sb96),
+    ] + ([(192, "urma_sent_192", "urma_du_192", sb192)] if args.include_t192 else []):
         xg, xgsf = make_npu_fp8((T_g, H), 45000 + T_g * 100 + rank)
         idxg, wg = make_ep64_topk(T_g, K, E, rank, "uniform", seed_offset=T_g)
         yg_tl, det_g, nan_g, urma_g, prof_g_tl, _ = run_tl(
             kname_g, T_g, xg, xgsf, idxg, wg, is_urma=True, use_sentinel=True, det_runs=1
         )
+        yg_du, det_gdu, nan_gdu, urma_gdu, prof_g_du, _ = run_tl(
+            kname_du, T_g, xg, xgsf, idxg, wg, is_urma=True, use_sentinel=True, det_runs=4 if T_g == 4 else 2
+        )
+        neq_g_du = int(sum_all(float((yg_tl.view(torch.int16) != yg_du.view(torch.int16)).sum().item()), group))
         yg_ac, prof_g_ac = run_ac(sb_g, T_g, xg, xgsf, idxg, wg)
         neq_g = int(sum_all(float((yg_tl.view(torch.int16) != yg_ac.view(torch.int16)).sum().item()), group)) if yg_ac is not None else -1
         results["cases"][f"T{T_g}_uniform"] = {
             "TL_URMA_Sentinel": {**prof_g_tl, "det_neq": det_g, "nan": nan_g, "urma_rows": urma_g},
+            "TL_URMA_DispURMA": {**prof_g_du, "det_neq": det_gdu, "nan": nan_gdu, "urma_rows": urma_gdu, "neq_vs_base": neq_g_du},
             "AscendC_DeepGEMM": {**prof_g_ac, "neq_vs_tl_urma": neq_g},
         }
         if rank == 0:
             ac_g_str = f"AC={prof_g_ac['max_us']:.2f} (mean {prof_g_ac['mean_us']:.2f}) | TL/AC={prof_g_tl['max_us']/prof_g_ac['max_us']:.4f}x | neq={neq_g}" if (run_ascendc and prof_g_ac["max_us"] > 0) else "AC=SKIPPED"
-            print(f"  T={T_g:<3d} uniform          : TL_URMA={prof_g_tl['max_us']:.2f} (mean {prof_g_tl['mean_us']:.2f}) | {ac_g_str}", flush=True)
+            print(f"  T={T_g:<3d} uniform          : TL_URMA={prof_g_tl['max_us']:.2f} (mean {prof_g_tl['mean_us']:.2f}) | DispURMA={prof_g_du['max_us']:.2f} (delta={prof_g_du['max_us']-prof_g_tl['max_us']:+.2f}, det={det_gdu}, neq={neq_g_du}, wqe={urma_gdu}) | {ac_g_str}", flush=True)
 
     # ==================================================================
     # PART 3: Real 64-Card 5-Stage Hardware Breakdown (Modeling Calibration!)
     # ==================================================================
     # First calibrate asc_get_system_cycle() counter frequency (MHz) directly against msprof dur_us on T=96 URMA!
     trace_specs = [
-        ("T96_uniform_URMA",       "tr_urma_96",     96, x96, x96_sf, idx96_u, w96_u, True,  True,  prof_urma["r0_us"]),
-        ("T96_uniform_URMA_RouteB","tr_urma_96_rb",  96, x96, x96_sf, idx96_u, w96_u, True,  True,  prof_urma_rb["r0_us"]),
-        ("T96_uniform_MTE_Sent",   "tr_mte_sent_96", 96, x96, x96_sf, idx96_u, w96_u, False, True,  prof_msent["r0_us"]),
-        ("T96_uniform_MTE_NoSent", "tr_mte_nos_96",  96, x96, x96_sf, idx96_u, w96_u, False, False, prof_mnos["r0_us"]),
-        ("T96_skew_URMA",          "tr_urma_96",     96, x96, x96_sf, idx96_s, w96_s, True,  True,  prof_sk_u["r0_us"]),
-        ("T96_skew_URMA_RouteB",   "tr_urma_96_rb",  96, x96, x96_sf, idx96_s, w96_s, True,  True,  prof_sk_rb["r0_us"]),
+        ("T96_uniform_URMA",         "tr_urma_96",     96, x96, x96_sf, idx96_u, w96_u, True,  True,  trace_off96,    prof_urma["r0_us"]),
+        ("T96_uniform_URMA_DispURMA","tr_urma_du_96",  96, x96, x96_sf, idx96_u, w96_u, True,  True,  trace_off96_du, prof_urma_du["r0_us"]),
+        ("T96_uniform_MTE_Sent",     "tr_mte_sent_96", 96, x96, x96_sf, idx96_u, w96_u, False, True,  trace_off96,    prof_msent["r0_us"]),
+        ("T96_uniform_MTE_NoSent",   "tr_mte_nos_96",  96, x96, x96_sf, idx96_u, w96_u, False, False, trace_off96,    prof_mnos["r0_us"]),
+        ("T96_skew_URMA",            "tr_urma_96",     96, x96, x96_sf, idx96_s, w96_s, True,  True,  trace_off96,    prof_sk_u["r0_us"]),
+        ("T96_skew_URMA_DispURMA",   "tr_urma_du_96",  96, x96, x96_sf, idx96_s, w96_s, True,  True,  trace_off96_du, prof_sk_du["r0_us"]),
     ]
     x4, x4_sf = make_npu_fp8((4, H), 45400 + rank)
     idx4, w4 = make_ep64_topk(4, K, E, rank, "uniform", seed_offset=4)
     trace_specs.append(
-        ("T4_uniform_URMA", "tr_urma_96", 4, x4, x4_sf, idx4, w4, True, True, results["cases"]["T4_uniform"]["TL_URMA_Sentinel"]["r0_us"])
+        ("T4_uniform_URMA", "tr_urma_96", 4, x4, x4_sf, idx4, w4, True, True, trace_off96, results["cases"]["T4_uniform"]["TL_URMA_Sentinel"]["r0_us"])
+    )
+    trace_specs.append(
+        ("T4_uniform_URMA_DispURMA", "tr_urma_du_96", 4, x4, x4_sf, idx4, w4, True, True, trace_off96_du, results["cases"]["T4_uniform"]["TL_URMA_DispURMA"]["r0_us"])
     )
 
     if rank == 0:
@@ -812,10 +836,10 @@ def worker(local_rank: int, args):
 
     # Ascend 950 asc_get_system_cycle() ticks at 50.0 MHz (verify on first trace against msprof r0_us!)
     sys_freq_mhz = 50.0
-    for idx_t, (tlabel, tkname, T_t, xt, xtsf, idxt, wt, is_u, use_s, ref_r0_us) in enumerate(trace_specs):
+    for idx_t, (tlabel, tkname, T_t, xt, xtsf, idxt, wt, is_u, use_s, tr_off, ref_r0_us) in enumerate(trace_specs):
         _, _, _, _, _, tr_raw = run_tl(
             tkname, T_t, xt, xtsf, idxt, wt,
-            is_urma=is_u, use_sentinel=use_s, det_runs=0, do_bench=False, trace_off=trace_off96
+            is_urma=is_u, use_sentinel=use_s, det_runs=0, do_bench=False, trace_off=tr_off
         )
         if idx_t == 0:
             # Verify system counter frequency using raw total cycles vs msprof r0_us
@@ -845,7 +869,8 @@ def worker(local_rank: int, args):
         results["traces"][tlabel] = st_agg
         if rank == 0:
             print(
-                f"  {tlabel:<22s} | meta={st_agg['T_meta_us']['max']:5.1f} (avg {st_agg['T_meta_us']['mean']:4.1f}) "
+                f"  {tlabel:<25s} | meta={st_agg['T_meta_us']['max']:5.1f} (avg {st_agg['T_meta_us']['mean']:4.1f}) "
+                f"| aiv1_i={st_agg['T_aiv1_init_us']['max']:4.1f} "
                 f"| fw_wait={st_agg['T_first_wave_wait_us']['max']:5.1f} (avg {st_agg['T_first_wave_wait_us']['mean']:4.1f}) "
                 f"| cmp={st_agg['T_compute_main_us']['max']:5.1f} | aiv0_w={st_agg['T_aiv0_weights_us']['max']:5.1f} "
                 f"| tail_comm={st_agg['T_tail_comm_us']['max']:5.1f} (avg {st_agg['T_tail_comm_us']['mean']:4.1f}) "
@@ -890,24 +915,29 @@ def main():
         from tvm.target import Target
         num_ranks = args.num_nodes * args.local_world_size
         E, H, I, K, SH = 576, 7168, 3072, 8, 1
-        lay96 = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I)
+        lay96 = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I, dispatch_urma=False)
+        lay96_du = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I, dispatch_urma=True)
         trace_off96 = lay96.num_aligned_bytes
+        trace_off96_du = lay96_du.num_aligned_bytes
         specs = [
-            ("urma_sent_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=0)),
-            ("urma_sent_96_rb",  dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=True,  trace_offset_bytes=0)),
-            ("mte_sent_96",      dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=0)),
-            ("mte_nosent_96",    dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=0)),
-            ("urma_sc_96",       dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=0)),
-            ("urma_sglang_96",   dict(cap=96,  has_rms_norm=False, low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=2.5,  early_shared_l2=False, trace_offset_bytes=0)),
-            ("urma_sglang_96_rb",dict(cap=96,  has_rms_norm=False, low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=2.5,  early_shared_l2=True,  trace_offset_bytes=0)),
-            ("tr_urma_96",       dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=trace_off96)),
-            ("tr_urma_96_rb",    dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=True,  trace_offset_bytes=trace_off96)),
-            ("tr_mte_sent_96",   dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=trace_off96)),
-            ("tr_mte_nos_96",    dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=trace_off96)),
+            ("urma_sent_96",      dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=0)),
+            ("urma_du_96",        dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  dispatch_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=0)),
+            ("mte_sent_96",       dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=0)),
+            ("mte_nosent_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, dispatch_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=0)),
+            ("urma_sc_96",        dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=0)),
+            ("urma_sglang_96",    dict(cap=96,  has_rms_norm=False, low_latency=True, combine_urma=True,  dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=2.5,  early_shared_l2=False, trace_offset_bytes=0)),
+            ("urma_sglang_96_du", dict(cap=96,  has_rms_norm=False, low_latency=True, combine_urma=True,  dispatch_urma=True,  use_sentinel_combine=True,  soft_clamp=True,  shared_routed_post_scale=2.5,  early_shared_l2=False, trace_offset_bytes=0)),
+            ("tr_urma_96",        dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=trace_off96)),
+            ("tr_urma_du_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=True,  dispatch_urma=True,  use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=trace_off96_du)),
+            ("tr_mte_sent_96",    dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, dispatch_urma=False, use_sentinel_combine=True,  soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=trace_off96)),
+            ("tr_mte_nos_96",     dict(cap=96,  has_rms_norm=True,  low_latency=True, combine_urma=False, dispatch_urma=False, use_sentinel_combine=False, soft_clamp=False, shared_routed_post_scale=None, early_shared_l2=False, trace_offset_bytes=trace_off96)),
         ]
         if args.include_t192:
             specs.append(
-                ("urma_sent_192", dict(cap=192, has_rms_norm=True, low_latency=True, combine_urma=True, use_sentinel_combine=True, soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0))
+                ("urma_sent_192", dict(cap=192, has_rms_norm=True, low_latency=True, combine_urma=True, dispatch_urma=False, use_sentinel_combine=True, soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0))
+            )
+            specs.append(
+                ("urma_du_192", dict(cap=192, has_rms_norm=True, low_latency=True, combine_urma=True, dispatch_urma=True, use_sentinel_combine=True, soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0))
             )
         t0 = time.time()
         with Target("ascend"):

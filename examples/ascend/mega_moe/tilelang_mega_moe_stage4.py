@@ -186,6 +186,7 @@ class Stage4WorkspaceLayout:
     num_topk: int
     hidden: int
     intermediate_hidden: int
+    dispatch_urma: bool = False
 
     def __post_init__(self):
         self.shared_intermediate_hidden = self.num_shared_experts * self.intermediate_hidden
@@ -271,14 +272,31 @@ class Stage4WorkspaceLayout:
         self.off_shared_l2_sf = alloc(sh_rows * _cdiv(self.shared_intermediate_hidden, MX_SF_DIVISOR), 2, K_BUF_ALIGN_BYTES)
 
         self.off_token_dst_meta = alloc(self.num_max_tokens_per_rank * self.num_topk, 4, K_BUF_ALIGN_BYTES)
+        self.dispatch_num_banks = 3
+        self.dispatch_sentinel_chunk_bytes = 512
+        self.dispatch_row_bytes = _aligned(self.hidden + self.num_input_sf_pairs * 2 + 32, self.dispatch_sentinel_chunk_bytes)
+        if self.dispatch_urma:
+            self.dispatch_send_bytes = self.num_max_tokens_per_rank * self.dispatch_row_bytes
+            self.dispatch_recv_bytes = (
+                self.dispatch_num_banks * self.num_ranks * self.num_max_tokens_per_rank * self.dispatch_row_bytes
+            )
+            self.off_dispatch_urma_send = alloc(self.dispatch_send_bytes, 1, K_BUF_ALIGN_BYTES)
+            self.off_dispatch_urma_recv = alloc(self.dispatch_recv_bytes, 1, K_BUF_ALIGN_BYTES)
+        else:
+            self.dispatch_send_bytes = 0
+            self.dispatch_recv_bytes = 0
+            self.off_dispatch_urma_send = 0
+            self.off_dispatch_urma_recv = 0
         self.num_aligned_bytes = _aligned(off, 2 * 1024 * 1024)
 
     def init_workspace(self, buf_u8: torch.Tensor, use_sentinel: bool = True) -> None:
-        """Zero control/scratch state and initialize both combine_input banks to 0xFF sentinels when enabled."""
+        """Zero control/scratch state and initialize combine/dispatch sentinel banks to 0xFF when enabled."""
         buf_u8.zero_()
         if use_sentinel:
             comb_bytes = self.combine_elems * 2
             buf_u8[self.off_combine_input : self.off_combine_input + comb_bytes].fill_(0xFF)
+            if self.dispatch_urma and self.dispatch_recv_bytes > 0:
+                buf_u8[self.off_dispatch_urma_recv : self.off_dispatch_urma_recv + self.dispatch_recv_bytes].fill_(0xFF)
 
     def slice_views(self, buf_u8: torch.Tensor) -> dict[str, torch.Tensor]:
         """Return zero-copy PyTorch views into the single symmetric workspace buffer."""
@@ -627,6 +645,7 @@ def build_mega_moe_stage4(
     soft_clamp: bool = False,
     shared_routed_post_scale: float | None = None,
     combine_urma: bool = False,
+    dispatch_urma: bool = False,
     use_sentinel_combine: bool | None = None,
     early_shared_l2: bool = False,
     rms_sentinel_half_db: bool = True,
@@ -655,6 +674,8 @@ def build_mega_moe_stage4(
     use_sentinel = bool(combine_urma or (low_latency and num_ranks > 8)) if use_sentinel_combine is None else bool(use_sentinel_combine)
     if combine_urma:
         assert use_sentinel, "combine_urma=True requires use_sentinel_combine=True"
+    if dispatch_urma:
+        assert combine_urma and num_ranks <= 64, "dispatch_urma=True requires combine_urma=True and num_ranks <= 64"
     if low_latency:
         assert num_max_tokens_per_rank <= K_NUM_FAST_SRC_SLOTS, (
             f"low_latency=True requires num_max_tokens_per_rank <= {K_NUM_FAST_SRC_SLOTS}, got {num_max_tokens_per_rank}"
@@ -675,6 +696,7 @@ def build_mega_moe_stage4(
         num_topk=num_topk,
         hidden=hidden,
         intermediate_hidden=intermediate_hidden,
+        dispatch_urma=dispatch_urma,
     )
 
     E_local = num_experts // num_ranks
@@ -711,6 +733,8 @@ def build_mega_moe_stage4(
         f"#define TL_S4_SGLANG_ROUTED_SCALE_BITS {sglang_scale_bits}u\n"
         f"#define TL_S4_USE_SENTINEL {1 if use_sentinel else 0}\n"
         f"#define TL_S4_COMBINE_URMA {1 if combine_urma else 0}\n"
+        f"#define TL_S4_DISPATCH_URMA {1 if dispatch_urma else 0}\n"
+        f"#define TL_S4_EXPECTED_WS_BYTES {ws_layout.num_aligned_bytes}ull\n"
         f"#define TL_S4_SOFT_CLAMP {1 if soft_clamp else 0}\n"
         f"#define TL_S4_EARLY_SHARED_L2 {1 if early_shared_l2 else 0}\n"
         f"#define TL_S4_RMS_SENTINEL_HALF_DB {1 if rms_sentinel_half_db else 0}\n"
