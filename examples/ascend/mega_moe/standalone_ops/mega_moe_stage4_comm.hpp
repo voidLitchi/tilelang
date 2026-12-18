@@ -58,6 +58,9 @@
 #ifndef TL_S4_DISPATCH_URMA
 #define TL_S4_DISPATCH_URMA 0
 #endif
+#ifndef TL_S4_DISPATCH_URMA_EXPERTS
+#define TL_S4_DISPATCH_URMA_EXPERTS 0
+#endif
 #ifndef TL_S4_SOFT_CLAMP
 #define TL_S4_SOFT_CLAMP 0
 #endif
@@ -168,11 +171,14 @@ inline constexpr bool kLowLatency = (TL_S4_LOW_LATENCY != 0);
 inline constexpr bool kUseSentinelCombine = (TL_S4_USE_SENTINEL != 0);
 inline constexpr bool kCombineUrma = (TL_S4_COMBINE_URMA != 0);
 inline constexpr bool kDispatchUrma = (TL_S4_DISPATCH_URMA != 0);
+inline constexpr uint32_t kDispatchUrmaExperts = static_cast<uint32_t>(TL_S4_DISPATCH_URMA_EXPERTS);
 inline constexpr bool kSoftClamp = (TL_S4_SOFT_CLAMP != 0);
 inline constexpr bool kSentinel = kLowLatency && kUseSentinelCombine;
 static_assert(!kCombineUrma || kSentinel, "TL_S4_COMBINE_URMA requires TL_S4_LOW_LATENCY and TL_S4_USE_SENTINEL");
 static_assert(!kDispatchUrma || (kCombineUrma && TL_S4_NUM_RANKS <= 64),
               "TL_S4_DISPATCH_URMA requires TL_S4_COMBINE_URMA and TL_S4_NUM_RANKS <= 64");
+static_assert(!kDispatchUrma || kDispatchUrmaExperts <= (TL_S4_NUM_EXPERTS / TL_S4_NUM_RANKS),
+              "TL_S4_DISPATCH_URMA_EXPERTS must be <= experts per rank");
 inline constexpr bool kEarlySharedL2 = (TL_S4_EARLY_SHARED_L2 != 0) && kLowLatency && (TL_S4_NUM_SHARED_EXPERTS > 0);
 inline constexpr bool kRmsSentinelHalfDb = (TL_S4_RMS_SENTINEL_HALF_DB != 0);
 inline constexpr uint64_t kTraceOffset = static_cast<uint64_t>(TL_S4_TRACE_OFFSET);
@@ -5250,6 +5256,11 @@ __aicore__ inline void aiv1_launch_dispatch_urma(
         for (uint32_t k = 0; k < kConfig.num_topk; ++k) {
             const uint32_t expert_idx = asc_load_dev(kWs.input.topk_idx.get_ptr<uint32_t>(buffer, topk_base + k));
             if (expert_idx < kConfig.num_experts) {
+                if constexpr (kDispatchUrmaExperts > 0u) {
+                    if ((expert_idx % kExpertsPerRank) >= kDispatchUrmaExperts) {
+                        continue;
+                    }
+                }
                 const uint32_t dst_rank = expert_idx / kExpertsPerRank;
                 if (jetty.has_peer(dst_rank)) {
                     peer_mask |= uint64_t{1} << dst_rank;
@@ -5732,7 +5743,9 @@ __aicore__ inline void aiv1_advance_dispatch_pull(
         const auto remote_base = sym_map(buffer, src_rank_idx, kUbOffsets.ptr());
 #if TL_S4_DISPATCH_URMA
         const auto* disp_jetty_state = reinterpret_cast<__ubuf__ Aiv1JettyState*>(static_cast<uintptr_t>(kUbJettyStateAddr));
-        const bool use_dispatch_urma = disp_jetty_state->peers[src_rank_idx].size != 0u;
+        const bool use_dispatch_urma =
+            (kDispatchUrmaExperts == 0u || pull.expert.local_expert_idx < kDispatchUrmaExperts) &&
+            (disp_jetty_state->peers[src_rank_idx].size != 0u);
 #else
         constexpr bool use_dispatch_urma = false;
 #endif

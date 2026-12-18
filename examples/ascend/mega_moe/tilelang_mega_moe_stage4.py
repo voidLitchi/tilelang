@@ -675,6 +675,7 @@ def build_mega_moe_stage4(
     shared_routed_post_scale: float | None = None,
     combine_urma: bool = False,
     dispatch_urma: bool = False,
+    dispatch_urma_experts: int = 0,
     use_sentinel_combine: bool | None = None,
     opt_meta: bool = True,
     opt_disp: bool = True,
@@ -708,6 +709,11 @@ def build_mega_moe_stage4(
         assert use_sentinel, "combine_urma=True requires use_sentinel_combine=True"
     if dispatch_urma:
         assert combine_urma and num_ranks <= 64, "dispatch_urma=True requires combine_urma=True and num_ranks <= 64"
+    if dispatch_urma_experts != 0:
+        assert dispatch_urma, "dispatch_urma_experts > 0 requires dispatch_urma=True"
+        assert 0 < int(dispatch_urma_experts) <= (num_experts // num_ranks), (
+            f"dispatch_urma_experts must be in [0, E_local={num_experts // num_ranks}], got {dispatch_urma_experts}"
+        )
     if low_latency:
         assert num_max_tokens_per_rank <= K_NUM_FAST_SRC_SLOTS, (
             f"low_latency=True requires num_max_tokens_per_rank <= {K_NUM_FAST_SRC_SLOTS}, got {num_max_tokens_per_rank}"
@@ -766,6 +772,7 @@ def build_mega_moe_stage4(
         f"#define TL_S4_USE_SENTINEL {1 if use_sentinel else 0}\n"
         f"#define TL_S4_COMBINE_URMA {1 if combine_urma else 0}\n"
         f"#define TL_S4_DISPATCH_URMA {1 if dispatch_urma else 0}\n"
+        f"#define TL_S4_DISPATCH_URMA_EXPERTS {int(dispatch_urma_experts) if dispatch_urma else 0}\n"
         f"#define TL_S4_EXPECTED_WS_BYTES {ws_layout.num_aligned_bytes}ull\n"
         f"#define TL_S4_SOFT_CLAMP {1 if soft_clamp else 0}\n"
         f"#define TL_S4_OPT_META {1 if opt_meta else 0}\n"
