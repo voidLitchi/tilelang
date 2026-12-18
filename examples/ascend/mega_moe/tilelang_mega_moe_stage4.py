@@ -70,37 +70,66 @@ _URMA_CDLL = None
 
 
 def ensure_urma_lib() -> ctypes.CDLL:
-    """Compile (if needed) and load the standalone HCOMM URMA channel helper library."""
-    global _URMA_CDLL
+    """Compile (if needed) into a node-local cache and load the standalone HCOMM URMA helper library.
+
+    Uses a node-local directory (TILELANG_CACHE_DIR or system temp) + content hash + fcntl.flock
+    + unique tmp filename so concurrent multi-node Docker ranks sharing an NFS mount never race
+    on `os.replace` / `dlopen` (preventing SIGBUS and cross-container PID collisions).
+    """
+    global _URMA_CDLL, TL_URMA_SO_PATH
     if _URMA_CDLL is not None:
         return _URMA_CDLL
-    need_build = (not TL_URMA_SO_PATH.exists()) or (
-        TL_URMA_CPP_PATH.exists() and TL_URMA_CPP_PATH.stat().st_mtime > TL_URMA_SO_PATH.stat().st_mtime
-    )
-    if need_build:
-        ascend_home = os.environ.get("ASCEND_HOME_PATH") or "/usr/local/Ascend/ascend-toolkit/latest"
-        tmp_so = TL_URMA_SO_PATH.with_name(f"{TL_URMA_SO_PATH.name}.tmp.{os.getpid()}")
-        cmd = [
-            "g++",
-            "-O2",
-            "-std=c++17",
-            "-shared",
-            "-fPIC",
-            str(TL_URMA_CPP_PATH),
-            f"-I{ascend_home}/include",
-            f"-L{ascend_home}/lib64",
-            "-lascendcl",
-            "-lhccl",
-            "-lhcomm",
-            f"-Wl,-rpath,{ascend_home}/lib64",
-            "-o",
-            str(tmp_so),
-        ]
-        gxx_env = os.environ.copy()
-        gxx_env.pop("CPLUS_INCLUDE_PATH", None)
-        subprocess.run(cmd, check=True, env=gxx_env)
-        os.replace(tmp_so, TL_URMA_SO_PATH)
-    lib = ctypes.CDLL(str(TL_URMA_SO_PATH))
+    import fcntl
+    import hashlib
+    import socket
+    import tempfile
+
+    ascend_home = os.environ.get("ASCEND_HOME_PATH") or "/usr/local/Ascend/ascend-toolkit/latest"
+    if not TL_URMA_CPP_PATH.exists():
+        if not TL_URMA_SO_PATH.exists():
+            raise FileNotFoundError(f"Neither {TL_URMA_CPP_PATH} nor {TL_URMA_SO_PATH} exists")
+        so_path = TL_URMA_SO_PATH
+    else:
+        cache_dir = Path(os.environ.get("TILELANG_CACHE_DIR") or tempfile.gettempdir()) / "tl_urma_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        h = hashlib.sha256(TL_URMA_CPP_PATH.read_bytes())
+        h.update(f"\0{os.path.realpath(ascend_home)}".encode("utf-8"))
+        so_path = cache_dir / f"libtl_urma_channels.{h.hexdigest()[:16]}.so"
+        if not so_path.exists():
+            lock_path = cache_dir / f"{so_path.name}.lock"
+            with open(lock_path, "a+b") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    if not so_path.exists():
+                        tmp_so = cache_dir / f"{so_path.name}.tmp.{socket.gethostname()}.{os.getpid()}"
+                        cmd = [
+                            "g++",
+                            "-O2",
+                            "-std=c++17",
+                            "-shared",
+                            "-fPIC",
+                            str(TL_URMA_CPP_PATH),
+                            f"-I{ascend_home}/include",
+                            f"-L{ascend_home}/lib64",
+                            "-lascendcl",
+                            "-lhccl",
+                            "-lhcomm",
+                            f"-Wl,-rpath,{ascend_home}/lib64",
+                            "-o",
+                            str(tmp_so),
+                        ]
+                        gxx_env = os.environ.copy()
+                        gxx_env.pop("CPLUS_INCLUDE_PATH", None)
+                        try:
+                            subprocess.run(cmd, check=True, env=gxx_env)
+                            os.replace(tmp_so, so_path)
+                        finally:
+                            if tmp_so.exists():
+                                tmp_so.unlink(missing_ok=True)
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    TL_URMA_SO_PATH = so_path
+    lib = ctypes.CDLL(str(so_path))
     lib.tl_urma_create.argtypes = [
         ctypes.c_char_p,
         ctypes.c_uint64,
@@ -186,6 +215,7 @@ class Stage4WorkspaceLayout:
     num_topk: int
     hidden: int
     intermediate_hidden: int
+    dispatch_urma: bool = False
 
     def __post_init__(self):
         self.shared_intermediate_hidden = self.num_shared_experts * self.intermediate_hidden
@@ -271,14 +301,31 @@ class Stage4WorkspaceLayout:
         self.off_shared_l2_sf = alloc(sh_rows * _cdiv(self.shared_intermediate_hidden, MX_SF_DIVISOR), 2, K_BUF_ALIGN_BYTES)
 
         self.off_token_dst_meta = alloc(self.num_max_tokens_per_rank * self.num_topk, 4, K_BUF_ALIGN_BYTES)
+        self.dispatch_num_banks = 3
+        self.dispatch_sentinel_chunk_bytes = 512
+        self.dispatch_row_bytes = _aligned(self.hidden + self.num_input_sf_pairs * 2 + 32, self.dispatch_sentinel_chunk_bytes)
+        if self.dispatch_urma:
+            self.dispatch_send_bytes = self.num_max_tokens_per_rank * self.dispatch_row_bytes
+            self.dispatch_recv_bytes = (
+                self.dispatch_num_banks * self.num_ranks * self.num_max_tokens_per_rank * self.dispatch_row_bytes
+            )
+            self.off_dispatch_urma_send = alloc(self.dispatch_send_bytes, 1, K_BUF_ALIGN_BYTES)
+            self.off_dispatch_urma_recv = alloc(self.dispatch_recv_bytes, 1, K_BUF_ALIGN_BYTES)
+        else:
+            self.dispatch_send_bytes = 0
+            self.dispatch_recv_bytes = 0
+            self.off_dispatch_urma_send = 0
+            self.off_dispatch_urma_recv = 0
         self.num_aligned_bytes = _aligned(off, 2 * 1024 * 1024)
 
     def init_workspace(self, buf_u8: torch.Tensor, use_sentinel: bool = True) -> None:
-        """Zero control/scratch state and initialize both combine_input banks to 0xFF sentinels when enabled."""
+        """Zero control/scratch state and initialize combine/dispatch sentinel banks to 0xFF when enabled."""
         buf_u8.zero_()
         if use_sentinel:
             comb_bytes = self.combine_elems * 2
             buf_u8[self.off_combine_input : self.off_combine_input + comb_bytes].fill_(0xFF)
+            if self.dispatch_urma and self.dispatch_recv_bytes > 0:
+                buf_u8[self.off_dispatch_urma_recv : self.off_dispatch_urma_recv + self.dispatch_recv_bytes].fill_(0xFF)
 
     def slice_views(self, buf_u8: torch.Tensor) -> dict[str, torch.Tensor]:
         """Return zero-copy PyTorch views into the single symmetric workspace buffer."""
@@ -627,7 +674,19 @@ def build_mega_moe_stage4(
     soft_clamp: bool = False,
     shared_routed_post_scale: float | None = None,
     combine_urma: bool = False,
+    dispatch_urma: bool = False,
+    dispatch_urma_experts: int = 0,
     use_sentinel_combine: bool | None = None,
+    opt_meta: bool = True,
+    opt_disp: bool = True,
+    opt_aiv0_prereduce: bool = True,
+    early_shared_l2: bool = False,
+    rms_sentinel_half_db: bool = True,
+    trace_offset_bytes: int = 0,
+    sim_meta_delay_cycles: int = 0,
+    sim_pull_delay_cycles: int = 0,
+    sim_push_delay_cycles: int = 0,
+    sim_tail_delay_cycles: int = 0,
 ):
     """Compile the Stage 4 1:1 AscendC-Parity TileLang Mega-MoE kernel (1 launch / rank, Prefill & Decode).
 
@@ -648,6 +707,13 @@ def build_mega_moe_stage4(
     use_sentinel = bool(combine_urma or (low_latency and num_ranks > 8)) if use_sentinel_combine is None else bool(use_sentinel_combine)
     if combine_urma:
         assert use_sentinel, "combine_urma=True requires use_sentinel_combine=True"
+    if dispatch_urma:
+        assert combine_urma and num_ranks <= 64, "dispatch_urma=True requires combine_urma=True and num_ranks <= 64"
+    if dispatch_urma_experts != 0:
+        assert dispatch_urma, "dispatch_urma_experts > 0 requires dispatch_urma=True"
+        assert 0 < int(dispatch_urma_experts) <= (num_experts // num_ranks), (
+            f"dispatch_urma_experts must be in [0, E_local={num_experts // num_ranks}], got {dispatch_urma_experts}"
+        )
     if low_latency:
         assert num_max_tokens_per_rank <= K_NUM_FAST_SRC_SLOTS, (
             f"low_latency=True requires num_max_tokens_per_rank <= {K_NUM_FAST_SRC_SLOTS}, got {num_max_tokens_per_rank}"
@@ -668,6 +734,7 @@ def build_mega_moe_stage4(
         num_topk=num_topk,
         hidden=hidden,
         intermediate_hidden=intermediate_hidden,
+        dispatch_urma=dispatch_urma,
     )
 
     E_local = num_experts // num_ranks
@@ -688,7 +755,7 @@ def build_mega_moe_stage4(
     RING_ROWS = ws_layout.num_ring_rows
     SH_M_BLKS = max(ws_layout.num_max_shared_m_blocks, 1)
     PADDED_SH_ROWS = max(ws_layout.num_padded_shared_rows, BLOCK_M)
-    WS_BYTES = ws_layout.num_aligned_bytes
+    WS_BYTES = max(ws_layout.num_aligned_bytes, int(trace_offset_bytes) + 4096) if trace_offset_bytes else ws_layout.num_aligned_bytes
 
     header_src = (
         f"#define TL_S4_NUM_RANKS {num_ranks}\n"
@@ -704,7 +771,20 @@ def build_mega_moe_stage4(
         f"#define TL_S4_SGLANG_ROUTED_SCALE_BITS {sglang_scale_bits}u\n"
         f"#define TL_S4_USE_SENTINEL {1 if use_sentinel else 0}\n"
         f"#define TL_S4_COMBINE_URMA {1 if combine_urma else 0}\n"
+        f"#define TL_S4_DISPATCH_URMA {1 if dispatch_urma else 0}\n"
+        f"#define TL_S4_DISPATCH_URMA_EXPERTS {int(dispatch_urma_experts) if dispatch_urma else 0}\n"
+        f"#define TL_S4_EXPECTED_WS_BYTES {ws_layout.num_aligned_bytes}ull\n"
         f"#define TL_S4_SOFT_CLAMP {1 if soft_clamp else 0}\n"
+        f"#define TL_S4_OPT_META {1 if opt_meta else 0}\n"
+        f"#define TL_S4_OPT_DISP {1 if opt_disp else 0}\n"
+        f"#define TL_S4_OPT_AIV0_PREREDUCE {1 if opt_aiv0_prereduce else 0}\n"
+        f"#define TL_S4_EARLY_SHARED_L2 {1 if early_shared_l2 else 0}\n"
+        f"#define TL_S4_RMS_SENTINEL_HALF_DB {1 if rms_sentinel_half_db else 0}\n"
+        f"#define TL_S4_TRACE_OFFSET {int(trace_offset_bytes)}ull\n"
+        f"#define TL_S4_SIM_META_DELAY_CYCLES {int(sim_meta_delay_cycles)}ull\n"
+        f"#define TL_S4_SIM_PULL_DELAY_CYCLES {int(sim_pull_delay_cycles)}ull\n"
+        f"#define TL_S4_SIM_PUSH_DELAY_CYCLES {int(sim_push_delay_cycles)}ull\n"
+        f"#define TL_S4_SIM_TAIL_DELAY_CYCLES {int(sim_tail_delay_cycles)}ull\n"
         + STAGE4_COMM_SRC
     )
 
