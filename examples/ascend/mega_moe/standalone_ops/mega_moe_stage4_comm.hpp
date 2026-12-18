@@ -5578,14 +5578,6 @@ __aicore__ inline int32_t aiv1_poll_epilogue_impl(
         asc_sync_data_barrier(DSB_DDR);
         st.num_routed_m_blocks = asc_load_dev(kWs.routed_m_block_count.get_ptr(buffer)) & kCountValueMask;
         st.metadata_ready = 1;
-#if TL_S4_DISPATCH_URMA
-        if (st.disp_submit_pending) {
-            auto* jetty_state = reinterpret_cast<__ubuf__ Aiv1JettyState*>(static_cast<uintptr_t>(kUbJettyStateAddr));
-            auto* wqe_stages = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(kUbWqeAddr));
-            urma::JettyView<kConfig.num_ranks, kCombineWqeRows + 1u> jetty{jetty_state, wqe_stages, st.urma, rank_idx};
-            aiv1_submit_dispatch_urma(buffer, st, jetty, num_tokens, rank_idx, core_idx);
-        }
-#endif
     }
     if (epi.phase == BlockPhase::kNone || epi.phase == BlockPhase::kDone) {
         return 0;
@@ -5827,7 +5819,11 @@ __aicore__ inline void aiv1_advance_dispatch_pull(
         const auto remote_base = sym_map(buffer, src_rank_idx, kUbOffsets.ptr());
 #if TL_S4_DISPATCH_URMA
         const auto* disp_jetty_state = reinterpret_cast<__ubuf__ Aiv1JettyState*>(static_cast<uintptr_t>(kUbJettyStateAddr));
-        const bool use_dispatch_urma = disp_jetty_state->peers[src_rank_idx].size != 0u;
+        // Hybrid two-wave dispatch: keep first wave (pool_block_idx < kNumFirstWaveBlocks) on
+        // demand-driven MTE Pull so T_meta & Wave-0 start stay uncontested; serve subsequent blocks
+        // from the single-doorbell URMA Push buffer.
+        const bool use_dispatch_urma =
+            (pull.pool_block_idx >= kNumFirstWaveBlocks) && (disp_jetty_state->peers[src_rank_idx].size != 0u);
 #else
         constexpr bool use_dispatch_urma = false;
 #endif
@@ -6156,11 +6152,13 @@ __aicore__ inline int32_t aiv1_tick_comm(
     auto& st = *reinterpret_cast<Aiv1State*>(st_raw);
     const bool pull_finished = (st.metadata_ready != 0) && (st.pull.pool_block_idx == st.num_routed_m_blocks);
 #if TL_S4_DISPATCH_URMA
-    if ((st.metadata_ready != 0 && st.disp_submit_pending) || (pull_finished && st.disp_reset_pending)) {
+    const bool first_wave_done = pull_finished || (st.pull.pool_block_idx >= kNumFirstWaveBlocks);
+    const bool need_disp_submit = (st.disp_submit_pending != 0u) && (st.metadata_ready != 0) && first_wave_done;
+    if (need_disp_submit || (pull_finished && st.disp_reset_pending)) {
         auto* jetty_state = reinterpret_cast<__ubuf__ Aiv1JettyState*>(static_cast<uintptr_t>(kUbJettyStateAddr));
         auto* wqe_stages = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(kUbWqeAddr));
         urma::JettyView<kConfig.num_ranks, kCombineWqeRows + 1u> jetty{jetty_state, wqe_stages, st.urma, rank_idx};
-        if (st.metadata_ready != 0 && st.disp_submit_pending) {
+        if (need_disp_submit) {
             aiv1_submit_dispatch_urma(buffer, st, jetty, num_tokens, rank_idx, core_idx);
         }
         if (pull_finished && st.disp_reset_pending) {
@@ -6173,10 +6171,14 @@ __aicore__ inline int32_t aiv1_tick_comm(
         (kLowLatency || st.published_prefix == ~uint64_t{0}) && st.push.pool_block_idx == st.num_routed_m_blocks) {
         return 1;
     }
-    if (!pull_finished && (st.metadata_ready != 0 || (kLowLatency && !kDispatchUrma && st.pull.pool_block_idx < kNumFirstWaveBlocks))) {
+    if (!pull_finished && (st.metadata_ready != 0 || (kLowLatency && st.pull.pool_block_idx < kNumFirstWaveBlocks))) {
         aiv1_advance_dispatch_pull(buffer, st, rank_idx, core_idx);
     }
-    if (st.metadata_ready != 0) {
+    if (st.metadata_ready != 0
+#if TL_S4_DISPATCH_URMA
+        && !st.disp_submit_pending
+#endif
+    ) {
         aiv1_advance_combine_push(buffer, st, rank_idx, core_idx);
     }
     if constexpr (!kLowLatency) {
