@@ -70,37 +70,66 @@ _URMA_CDLL = None
 
 
 def ensure_urma_lib() -> ctypes.CDLL:
-    """Compile (if needed) and load the standalone HCOMM URMA channel helper library."""
-    global _URMA_CDLL
+    """Compile (if needed) into a node-local cache and load the standalone HCOMM URMA helper library.
+
+    Uses a node-local directory (TILELANG_CACHE_DIR or system temp) + content hash + fcntl.flock
+    + unique tmp filename so concurrent multi-node Docker ranks sharing an NFS mount never race
+    on `os.replace` / `dlopen` (preventing SIGBUS and cross-container PID collisions).
+    """
+    global _URMA_CDLL, TL_URMA_SO_PATH
     if _URMA_CDLL is not None:
         return _URMA_CDLL
-    need_build = (not TL_URMA_SO_PATH.exists()) or (
-        TL_URMA_CPP_PATH.exists() and TL_URMA_CPP_PATH.stat().st_mtime > TL_URMA_SO_PATH.stat().st_mtime
-    )
-    if need_build:
-        ascend_home = os.environ.get("ASCEND_HOME_PATH") or "/usr/local/Ascend/ascend-toolkit/latest"
-        tmp_so = TL_URMA_SO_PATH.with_name(f"{TL_URMA_SO_PATH.name}.tmp.{os.getpid()}")
-        cmd = [
-            "g++",
-            "-O2",
-            "-std=c++17",
-            "-shared",
-            "-fPIC",
-            str(TL_URMA_CPP_PATH),
-            f"-I{ascend_home}/include",
-            f"-L{ascend_home}/lib64",
-            "-lascendcl",
-            "-lhccl",
-            "-lhcomm",
-            f"-Wl,-rpath,{ascend_home}/lib64",
-            "-o",
-            str(tmp_so),
-        ]
-        gxx_env = os.environ.copy()
-        gxx_env.pop("CPLUS_INCLUDE_PATH", None)
-        subprocess.run(cmd, check=True, env=gxx_env)
-        os.replace(tmp_so, TL_URMA_SO_PATH)
-    lib = ctypes.CDLL(str(TL_URMA_SO_PATH))
+    import fcntl
+    import hashlib
+    import socket
+    import tempfile
+
+    ascend_home = os.environ.get("ASCEND_HOME_PATH") or "/usr/local/Ascend/ascend-toolkit/latest"
+    if not TL_URMA_CPP_PATH.exists():
+        if not TL_URMA_SO_PATH.exists():
+            raise FileNotFoundError(f"Neither {TL_URMA_CPP_PATH} nor {TL_URMA_SO_PATH} exists")
+        so_path = TL_URMA_SO_PATH
+    else:
+        cache_dir = Path(os.environ.get("TILELANG_CACHE_DIR") or tempfile.gettempdir()) / "tl_urma_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        h = hashlib.sha256(TL_URMA_CPP_PATH.read_bytes())
+        h.update(f"\0{os.path.realpath(ascend_home)}".encode("utf-8"))
+        so_path = cache_dir / f"libtl_urma_channels.{h.hexdigest()[:16]}.so"
+        if not so_path.exists():
+            lock_path = cache_dir / f"{so_path.name}.lock"
+            with open(lock_path, "a+b") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    if not so_path.exists():
+                        tmp_so = cache_dir / f"{so_path.name}.tmp.{socket.gethostname()}.{os.getpid()}"
+                        cmd = [
+                            "g++",
+                            "-O2",
+                            "-std=c++17",
+                            "-shared",
+                            "-fPIC",
+                            str(TL_URMA_CPP_PATH),
+                            f"-I{ascend_home}/include",
+                            f"-L{ascend_home}/lib64",
+                            "-lascendcl",
+                            "-lhccl",
+                            "-lhcomm",
+                            f"-Wl,-rpath,{ascend_home}/lib64",
+                            "-o",
+                            str(tmp_so),
+                        ]
+                        gxx_env = os.environ.copy()
+                        gxx_env.pop("CPLUS_INCLUDE_PATH", None)
+                        try:
+                            subprocess.run(cmd, check=True, env=gxx_env)
+                            os.replace(tmp_so, so_path)
+                        finally:
+                            if tmp_so.exists():
+                                tmp_so.unlink(missing_ok=True)
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    TL_URMA_SO_PATH = so_path
+    lib = ctypes.CDLL(str(so_path))
     lib.tl_urma_create.argtypes = [
         ctypes.c_char_p,
         ctypes.c_uint64,

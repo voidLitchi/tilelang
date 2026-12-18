@@ -258,8 +258,12 @@ def worker(local_rank: int, args):
             flush=True,
         )
 
-    # Ensure pre-compiled URMA library is loaded before any CPLUS_INCLUDE_PATH manipulation
-    ensure_urma_lib()
+    # Compile URMA helper once per node (into node-local cache) before other ranks dlopen it
+    if local_rank == 0:
+        ensure_urma_lib()
+    dist.barrier(group)
+    if local_rank != 0:
+        ensure_urma_lib()
 
     # Prepare weights (exact realistic FP4 routed + FP8 shared)
     w1_raw = make_npu_fp4((e_loc, 2 * I, H), 30000 + rank)
