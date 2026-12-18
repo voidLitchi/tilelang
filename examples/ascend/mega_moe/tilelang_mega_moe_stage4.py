@@ -647,6 +647,9 @@ def build_mega_moe_stage4(
     combine_urma: bool = False,
     dispatch_urma: bool = False,
     use_sentinel_combine: bool | None = None,
+    opt_meta: bool = True,
+    opt_disp: bool = True,
+    opt_aiv0_prereduce: bool = True,
     early_shared_l2: bool = False,
     rms_sentinel_half_db: bool = True,
     trace_offset_bytes: int = 0,
@@ -736,6 +739,9 @@ def build_mega_moe_stage4(
         f"#define TL_S4_DISPATCH_URMA {1 if dispatch_urma else 0}\n"
         f"#define TL_S4_EXPECTED_WS_BYTES {ws_layout.num_aligned_bytes}ull\n"
         f"#define TL_S4_SOFT_CLAMP {1 if soft_clamp else 0}\n"
+        f"#define TL_S4_OPT_META {1 if opt_meta else 0}\n"
+        f"#define TL_S4_OPT_DISP {1 if opt_disp else 0}\n"
+        f"#define TL_S4_OPT_AIV0_PREREDUCE {1 if opt_aiv0_prereduce else 0}\n"
         f"#define TL_S4_EARLY_SHARED_L2 {1 if early_shared_l2 else 0}\n"
         f"#define TL_S4_RMS_SENTINEL_HALF_DB {1 if rms_sentinel_half_db else 0}\n"
         f"#define TL_S4_TRACE_OFFSET {int(trace_offset_bytes)}ull\n"
