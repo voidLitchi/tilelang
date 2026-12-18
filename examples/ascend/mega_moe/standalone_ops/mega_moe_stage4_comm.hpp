@@ -5133,11 +5133,7 @@ inline constexpr ub_ptr<uint8_t> kUbDispatchPack(
     1, kDispatchRowBytes, aligned(kUbWqeAddr + (kCombineWqeRows + 1u) * urma::kNumWQEBBBytes, 64u));
 inline constexpr ub_ptr<uint64_t> kUbDispatchSentinel(
     1, kDataBlockBytes / sizeof(uint64_t), aligned(kUbDispatchPack.offset(kNumPullStages), 32u));
-inline constexpr uint32_t kDispatchMaxLocalTokens =
-    cdiv(kWs.config.num_max_tokens_per_rank, kNumAICores);
-inline constexpr ub_ptr<uint64_t> kUbDispatchMasks(
-    1, kDispatchMaxLocalTokens, aligned(kUbDispatchSentinel.offset(1), 32u));
-static_assert(kUbDispatchMasks.offset(1) <= UBSizeBytes, "AIV1 Dispatch URMA UB overflow");
+static_assert(kUbDispatchSentinel.offset(1) <= UBSizeBytes, "AIV1 Dispatch URMA UB overflow");
 #endif
 #endif
 
@@ -5190,8 +5186,6 @@ struct Aiv1State {
 #if TL_S4_DISPATCH_URMA
     uint32_t disp_bank = 0;
     uint32_t disp_reset_pending = 0;
-    uint32_t disp_submit_pending = 0;
-    uint32_t disp_next_local_idx = 0;
 #endif
     DispatchPullState pull{};
     EpilogueState epi{};
@@ -5220,11 +5214,7 @@ __aicore__ inline void aiv1_publish_block_progress(
 }
 
 #if TL_S4_DISPATCH_URMA
-// Phase 1 (aiv1_init, while AIV0 runs build_metadata_vf): pure local 3-stage pack of
-// (in_x[t] || in_x_sf[t] || zero-tail) into dispatch_urma_send[t], plus pre-building the first
-// batch_cap WQEs in UB wqe_stages. Zero bytes are sent onto the inter-node fabric here so AIV0's
-// latency-sensitive asc_stcg metadata barrier is never HoL-blocked.
-__aicore__ inline void aiv1_pack_dispatch_urma(
+__aicore__ inline void aiv1_launch_dispatch_urma(
     __gm__ uint8_t* buffer,
     Aiv1State& st,
     urma::JettyView<kWs.config.num_ranks, kCombineWqeRows + 1u>& jetty,
@@ -5235,18 +5225,16 @@ __aicore__ inline void aiv1_pack_dispatch_urma(
     constexpr uint32_t kExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
     constexpr uint32_t kSfBytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
     constexpr uint32_t kPayloadBytes = kConfig.hidden + kSfBytes;
-    constexpr uint32_t kTailU64s = (kDispatchRowBytes - kPayloadBytes) / sizeof(uint64_t);
     auto* jetty_state = jetty.state;
-    auto* masks_ub = kUbDispatchMasks.ptr();
+    auto* pack_ub = kUbDispatchPack[0].ptr();
 
-    // Zero-pad tail bytes once for all kNumPullStages pack buffers; DMA copies below only touch [0 .. kPayloadBytes).
-    #pragma unroll
-    for (uint32_t s = 0; s < kNumPullStages; ++s) {
-        auto* tail_u64 = reinterpret_cast<__ubuf__ uint64_t*>(kUbDispatchPack[s].ptr() + kPayloadBytes);
-        #pragma unroll 4
-        for (uint32_t i = 0; i < kTailU64s; ++i) {
-            tail_u64[i] = 0ull;
-        }
+    // Zero-pad the tail bytes once; DMA copies below only touch [0 .. kPayloadBytes).
+    // The final 512B chunk's last 8 bytes are therefore always 0 (never 0xFF sentinel).
+    auto* tail_u64 = reinterpret_cast<__ubuf__ uint64_t*>(pack_ub + kPayloadBytes);
+    constexpr uint32_t kTailU64s = (kDispatchRowBytes - kPayloadBytes) / sizeof(uint64_t);
+    #pragma unroll 4
+    for (uint32_t i = 0; i < kTailU64s; ++i) {
+        tail_u64[i] = 0ull;
     }
     asc_sync_data_barrier(DSB_UB);
 
@@ -5254,14 +5242,8 @@ __aicore__ inline void aiv1_pack_dispatch_urma(
         kWs.dispatch_urma_recv.offset +
         (static_cast<uint64_t>(st.disp_bank) * kConfig.num_ranks + rank_idx) * kConfig.num_max_tokens_per_rank *
             kDispatchRowBytes;
-    const uint32_t batch_cap = s4_min(st.urma.batch_rows, jetty_state->sq_depth - 4u);
 
-    uint32_t local_idx = 0u;
-    uint32_t stage = 0u;
-    bool wqe_full = false;
-    uint32_t has_any_peer = 0u;
-
-    for (uint32_t t = core_idx; t < num_tokens; t += kNumAICores, ++local_idx) {
+    for (uint32_t t = core_idx; t < num_tokens; t += kNumAICores) {
         uint64_t peer_mask = 0ull;
         const uint64_t topk_base = static_cast<uint64_t>(t) * kConfig.num_topk;
         #pragma unroll
@@ -5274,14 +5256,9 @@ __aicore__ inline void aiv1_pack_dispatch_urma(
                 }
             }
         }
-        masks_ub[local_idx] = peer_mask;
         if (peer_mask == 0ull) {
             continue;
         }
-        has_any_peer = 1u;
-
-        auto* pack_ub = kUbDispatchPack[stage].ptr();
-        wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
         copy_gm_to_ub(
             pack_ub,
             reinterpret_cast<__gm__ uint8_t*>(kWs.input.acts.data.get_ptr(buffer, static_cast<uint64_t>(t) * kConfig.hidden)),
@@ -5290,76 +5267,15 @@ __aicore__ inline void aiv1_pack_dispatch_urma(
             pack_ub + kConfig.hidden,
             reinterpret_cast<__gm__ uint8_t*>(kWs.input.acts.sf.get_ptr(buffer, static_cast<uint64_t>(t) * kConfig.num_input_sf_pairs)),
             1, kSfBytes, kSfBytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-        notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage);
-        wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage);
+        notify<PIPE_MTE2, PIPE_MTE3>(kDispatchPackFull);
+        wait<PIPE_MTE2, PIPE_MTE3>(kDispatchPackFull);
+
         const auto send_dst = kWs.dispatch_urma_send.get_ptr(buffer, static_cast<uint64_t>(t) * kDispatchRowBytes);
         copy_ub_to_gm(send_dst, pack_ub, 1, kDispatchRowBytes, kDispatchRowBytes, kWriteThroughShare);
-        notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
-        stage = (stage + 1u == kNumPullStages) ? 0u : (stage + 1u);
 
-        if (!wqe_full) {
-            uint32_t n_peers = 0u;
-            for (uint64_t m = peer_mask; m != 0ull; m &= m - 1ull) {
-                ++n_peers;
-            }
-            if (st.urma.num_written_wqes + n_peers <= batch_cap) {
-                if (st.urma.num_written_wqes == 0u) {
-                    jetty.begin_stage(jetty_state->head);
-                }
-                const uint64_t remote_dst_off = bank_rank_base + static_cast<uint64_t>(t) * kDispatchRowBytes;
-                for (uint64_t m = peer_mask; m != 0ull; m &= m - 1ull) {
-                    const uint32_t dst_rank = static_cast<uint32_t>(asc_ffz(~m));
-                    jetty_state->head = jetty.write_at(jetty_state->head, dst_rank, remote_dst_off, send_dst, kDispatchRowBytes);
-                }
-            } else {
-                wqe_full = true;
-                st.disp_next_local_idx = local_idx;
-            }
-        }
-    }
-    if (!wqe_full) {
-        st.disp_next_local_idx = local_idx;
-    }
-    st.disp_submit_pending = has_any_peer;
-}
-
-// Phase 2 (fired once st.metadata_ready != 0): flush & ring one single URMA doorbell for all
-// pre-built WQEs (and stream any overflow tokens when T > 256). submit(false) waits for kCommDone
-// on FIFO PIPE_MTE3 before ringing the doorbell, guaranteeing send_dst & WQE stores are visible.
-__aicore__ inline void aiv1_submit_dispatch_urma(
-    __gm__ uint8_t* buffer,
-    Aiv1State& st,
-    urma::JettyView<kWs.config.num_ranks, kCombineWqeRows + 1u>& jetty,
-    uint32_t num_tokens,
-    uint32_t rank_idx,
-    uint32_t core_idx) {
-    if (!st.disp_submit_pending) {
-        return;
-    }
-    st.disp_submit_pending = 0u;
-    if (st.urma.num_written_wqes > 0u) {
-        jetty.submit(false);
-    }
-    constexpr auto& kConfig = kWs.config;
-    const uint32_t first_t = core_idx + st.disp_next_local_idx * kNumAICores;
-    if (first_t >= num_tokens) {
-        return;
-    }
-    auto* jetty_state = jetty.state;
-    const auto* masks_ub = kUbDispatchMasks.ptr();
-    const uint64_t bank_rank_base =
-        kWs.dispatch_urma_recv.offset +
-        (static_cast<uint64_t>(st.disp_bank) * kConfig.num_ranks + rank_idx) * kConfig.num_max_tokens_per_rank *
-            kDispatchRowBytes;
-    const uint32_t batch_cap = s4_min(st.urma.batch_rows, jetty_state->sq_depth - 4u);
-    const uint32_t tok_need = s4_min(kConfig.num_topk, batch_cap);
-    for (uint32_t t = first_t; t < num_tokens; t += kNumAICores, ++st.disp_next_local_idx) {
-        const uint64_t peer_mask = masks_ub[st.disp_next_local_idx];
-        if (peer_mask == 0ull) {
-            continue;
-        }
-        const auto send_dst = kWs.dispatch_urma_send.get_ptr(buffer, static_cast<uint64_t>(t) * kDispatchRowBytes);
         const uint64_t remote_dst_off = bank_rank_base + static_cast<uint64_t>(t) * kDispatchRowBytes;
+        const uint32_t batch_cap = s4_min(st.urma.batch_rows, jetty_state->sq_depth - 4u);
+        const uint32_t tok_need = s4_min(kConfig.num_topk, batch_cap);
         for (uint64_t m = peer_mask; m != 0ull; m &= m - 1ull) {
             if (st.urma.num_written_wqes == 0u) {
                 if (jetty_state->head - jetty_state->start_head + tok_need + 4u >= jetty_state->sq_depth ||
@@ -5375,8 +5291,7 @@ __aicore__ inline void aiv1_submit_dispatch_urma(
                 jetty.submit(false);
             }
         }
-    }
-    if (st.urma.num_written_wqes > 0u) {
+        // submit(false) waits for kCommDone (ensuring send_dst & WQE MTE3 stores finish) and rings doorbell.
         jetty.submit(false);
     }
 }
@@ -5437,8 +5352,6 @@ __aicore__ inline void aiv1_init(
 #if TL_S4_DISPATCH_URMA
     st.disp_bank = static_cast<uint32_t>(current_epoch % kDispatchNumBanks);
     st.disp_reset_pending = (current_epoch > 1ull) ? 1u : 0u;
-    st.disp_submit_pending = 0u;
-    st.disp_next_local_idx = 0u;
 #endif
     st.num_routed_m_blocks = 0;
     st.metadata_ready = 0;
@@ -5510,7 +5423,7 @@ __aicore__ inline void aiv1_init(
         jetty.init(reinterpret_cast<__gm__ void*>(static_cast<uint64_t>(urma_channels_addr)), core_idx, jetty_cache_gm);
         wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 #if TL_S4_DISPATCH_URMA
-        aiv1_pack_dispatch_urma(buffer, st, jetty, num_tokens, rank_idx, core_idx);
+        aiv1_launch_dispatch_urma(buffer, st, jetty, num_tokens, rank_idx, core_idx);
 #endif
     }
 #else
@@ -5819,11 +5732,7 @@ __aicore__ inline void aiv1_advance_dispatch_pull(
         const auto remote_base = sym_map(buffer, src_rank_idx, kUbOffsets.ptr());
 #if TL_S4_DISPATCH_URMA
         const auto* disp_jetty_state = reinterpret_cast<__ubuf__ Aiv1JettyState*>(static_cast<uintptr_t>(kUbJettyStateAddr));
-        // Hybrid two-wave dispatch: keep first wave (pool_block_idx < kNumFirstWaveBlocks) on
-        // demand-driven MTE Pull so T_meta & Wave-0 start stay uncontested; serve subsequent blocks
-        // from the single-doorbell URMA Push buffer.
-        const bool use_dispatch_urma =
-            (pull.pool_block_idx >= kNumFirstWaveBlocks) && (disp_jetty_state->peers[src_rank_idx].size != 0u);
+        const bool use_dispatch_urma = disp_jetty_state->peers[src_rank_idx].size != 0u;
 #else
         constexpr bool use_dispatch_urma = false;
 #endif
@@ -6152,18 +6061,11 @@ __aicore__ inline int32_t aiv1_tick_comm(
     auto& st = *reinterpret_cast<Aiv1State*>(st_raw);
     const bool pull_finished = (st.metadata_ready != 0) && (st.pull.pool_block_idx == st.num_routed_m_blocks);
 #if TL_S4_DISPATCH_URMA
-    const bool first_wave_done = pull_finished || (st.pull.pool_block_idx >= kNumFirstWaveBlocks);
-    const bool need_disp_submit = (st.disp_submit_pending != 0u) && (st.metadata_ready != 0) && first_wave_done;
-    if (need_disp_submit || (pull_finished && st.disp_reset_pending)) {
+    if (pull_finished && st.disp_reset_pending) {
         auto* jetty_state = reinterpret_cast<__ubuf__ Aiv1JettyState*>(static_cast<uintptr_t>(kUbJettyStateAddr));
         auto* wqe_stages = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(kUbWqeAddr));
         urma::JettyView<kConfig.num_ranks, kCombineWqeRows + 1u> jetty{jetty_state, wqe_stages, st.urma, rank_idx};
-        if (need_disp_submit) {
-            aiv1_submit_dispatch_urma(buffer, st, jetty, num_tokens, rank_idx, core_idx);
-        }
-        if (pull_finished && st.disp_reset_pending) {
-            aiv1_reset_dispatch_bank(buffer, st, jetty, core_idx);
-        }
+        aiv1_reset_dispatch_bank(buffer, st, jetty, core_idx);
     }
 #endif
     if (pull_finished &&
@@ -6174,11 +6076,7 @@ __aicore__ inline int32_t aiv1_tick_comm(
     if (!pull_finished && (st.metadata_ready != 0 || (kLowLatency && st.pull.pool_block_idx < kNumFirstWaveBlocks))) {
         aiv1_advance_dispatch_pull(buffer, st, rank_idx, core_idx);
     }
-    if (st.metadata_ready != 0
-#if TL_S4_DISPATCH_URMA
-        && !st.disp_submit_pending
-#endif
-    ) {
+    if (st.metadata_ready != 0) {
         aiv1_advance_combine_push(buffer, st, rank_idx, core_idx);
     }
     if constexpr (!kLowLatency) {
@@ -6232,11 +6130,6 @@ __aicore__ inline void aiv1_final_reduce(
         auto* jetty_state = reinterpret_cast<__ubuf__ Aiv1JettyState*>(static_cast<uintptr_t>(kUbJettyStateAddr));
         auto* wqe_stages = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(kUbWqeAddr));
         urma::JettyView<kConfig.num_ranks, kCombineWqeRows + 1u> jetty{jetty_state, wqe_stages, st.urma, rank_idx};
-#if TL_S4_DISPATCH_URMA
-        if (st.disp_submit_pending) {
-            aiv1_submit_dispatch_urma(buffer, st, jetty, num_tokens, rank_idx, core_idx);
-        }
-#endif
         jetty.submit(true);
         wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
         const uint32_t num_urma_rows = jetty_state->committed_head - st.urma.initial_head - st.urma.num_nop_wqes;
