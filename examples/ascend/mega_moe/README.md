@@ -1,6 +1,13 @@
-# TileLang Ascend Mega-MoE (`Ascend950DT_9582`, 8-Card E2E — Stage 4 Manual-Schedule Single Mega-Kernel)
+# TileLang Ascend Mega-MoE (`Ascend950DT_9582`, 8-Card / 64-Card EP64 — Stage 4 Manual-Schedule Single Mega-Kernel)
 
-High-performance TileLang implementation of `deep_gemm::fp8_fp4_mega_moe` on **8× Ascend 950DT** (`Ascend950DT_9582`, 32 AIC / 64 AIV per card, CANN 9.3.0 + HCCL UBMEM `SymmBuffer`).
+High-performance TileLang implementation of `deep_gemm::fp8_fp4_mega_moe` on **Ascend 950DT** (`Ascend950DT_9582`, 32 AIC / 64 AIV per card, CANN 9.3.0 + HCCL UBMEM `SymmBuffer` + 2-lane HCOMM URMA).
+
+> **快速文檔導航（`feat/mega-moe` 開發與驗證分支）**：
+> - **驗證、泛化測試與指令級流水採集指南（推薦優先閱讀）**：[`TESTING_AND_PROFILING_GUIDE.md`](./TESTING_AND_PROFILING_GUIDE.md)
+> - **8 機 64 卡 EP64 極簡實測指南**：[`EP64_RUN_GUIDE.md`](./EP64_RUN_GUIDE.md)
+> - **EP64 Decode 優化歷程與交接文檔**：[`docs/HANDOFF_MEGA_MOE_STAGE4.md`](./docs/HANDOFF_MEGA_MOE_STAGE4.md)
+> - **算子流程圖（Prefill / Decode）**：[`docs/mega_moe_stage4_flowchart.md`](./docs/mega_moe_stage4_flowchart.md)
+> - **框架接入最小精簡分支**：`feat/mega-moe-stage4-clean`（僅含執行期核心檔、`demo_stage4.py` 與接入說明）
 
 ## Architecture Confirmation & Directory Layout
 
@@ -13,26 +20,33 @@ High-performance TileLang implementation of `deep_gemm::fp8_fp4_mega_moe` on **8
 
 ```text
 mega_moe/
-├── tilelang_mega_moe_stage4.py      # Stage 4 最终单一完全融合 8 卡 Mega-Kernel (1 launch/rank, 手排流水)
-├── stage4_8card_smoke_and_bench.py  # Stage 4 8 卡 UBMEM 精度校验与 Prefill 性能测试脚本 (H=7168, T=2048/4096/8192)
-├── tilelang_mega_moe_stage2.py      # Stage 3d AutoSchedule 单一融合 Mega-Kernel (历史对照)
-├── tl_mega_comm.hpp                 # Stage 2/3 8 卡 UBMEM/P2P 通信头文件
-├── stage3_8card_smoke_and_bench.py  # Stage 3b/3d 8 卡测试脚本
-├── README.md                        # 架构流程图、数学单元级流程图与完整输入输出规格
-├── report/                          # 各阶段 8 卡优化性能报告
-│   ├── mega_moe_stage3b_perf_report.md
-│   ├── mega_moe_stage3c_perf_report.md
-│   ├── mega_moe_stage3d_perf_report.md
-│   ├── mega_moe_stage4_perf_report.md
-│   └── mega_moe_stage4_decode_perf_report.md
-└── standalone_ops/                  # 中间独立算子、核内通算重叠 Hook 与编译器补丁
-    ├── mega_moe_stage4_comm.hpp     # Stage 4 512-SIMT 元数据 / 双核进度 / 流式 Combine+RMSNorm 内联库
-    ├── fp8_fp4_grouped_gemm.py      # 独立 FP8×FP4 M-Grouped GEMM
-    ├── tilelang_moe_ffn.py          # 独立 2-kernel Routed MoE FFN
-    ├── shared_expert_ffn.py         # 独立 Shared Expert FFN (FP8×FP8)
-    ├── combine_reduce_rmsnorm.py    # 独立 64-AIV Combine Reduce (+ RMSNorm)
-    ├── mega_moe_sync_hooks.hpp      # Stage 2/3b/3c/3d 核内 Hook
-    └── tilelang_fp8_nz_ub2l1.patch  # TileLang 8-bit NZ UB->L1B 补丁
+├── tilelang_mega_moe_stage4.py        # Stage 4 單一完全融合 Mega-Kernel (Prefill & Decode, URMA + E2)
+├── TESTING_AND_PROFILING_GUIDE.md     # 驗證、泛化測試與指令級流水採集完整指南（推薦入口）
+├── EP64_RUN_GUIDE.md                  # 8 機 64 卡 EP64 一鍵測試極簡指南
+├── run_ep64_node.sh                   # 8 機單節點入口（含 --check / --precompile）
+├── launch_ep64_cluster.sh             # 免密 SSH 8 機一鍵拉起腳本
+├── bench_ep64_stage4.py               # 真實 64 卡 EP64 全套基準（21 組變體 + 5 階段 trace）
+├── calibrate_proxy_from_ep64.py       # 離線從 ep64_results.json 生成 ep64_summary.md
+├── run_inst_prof.sh                   # v4 指令級流水採集入口（--sync-mode 0/1）
+├── bench_ep64_inst_prof.py            # 8 卡 / 64 卡指令級硬體時間戳採集腳本
+├── analyze_mega_moe_inst_profile.py   # 離線流水分析（輸出 summary.txt / 4 CSV / Perfetto JSON）
+├── test_stage4_glm_sglang_parity.py   # GLM soft_clamp / SGLang post_scale / masked -1 專項回歸
+├── stage4_ep64_proxy_bench.py         # 單機 8 卡 EP64 代理建模基準
+├── stage4_8card_smoke_and_bench.py    # 單機 8 卡通用 Shape 泛化冒煙與 Prefill/Decode 基準
+├── tilelang_mega_moe_stage2.py        # Stage 3d 歷史對照
+├── tl_mega_comm.hpp                   # Stage 2/3 歷史通信頭文件
+├── stage3_8card_smoke_and_bench.py    # Stage 3b/3d 歷史測試腳本
+├── README.md                          # 架構概述、數學單元流程圖與單機歷史基準
+├── docs/                              # 交接文檔、流程圖、容器遷移指南與 64 卡校準報告
+└── standalone_ops/
+    ├── mega_moe_stage4_comm.hpp       # Stage 4 Device 端通算融合 / URMA / Sentinel 頭文件
+    ├── mega_moe_stage4_prof.hpp       # v4 指令級硬體時間戳插樁頭文件
+    ├── tl_urma_channels.cpp           # Host 端 2-lane HCOMM UBC_CTP (URMA) 通道封裝
+    ├── fp8_fp4_grouped_gemm.py        # 獨立 FP8×FP4 M-Grouped GEMM
+    ├── tilelang_moe_ffn.py            # 獨立 2-kernel Routed MoE FFN
+    ├── shared_expert_ffn.py           # 獨立 Shared Expert FFN (FP8×FP8)
+    ├── combine_reduce_rmsnorm.py      # 獨立 64-AIV Combine Reduce (+ RMSNorm)
+    └── mega_moe_sync_hooks.hpp        # Stage 2/3 歷史核內 Hook
 ```
 
 ---

@@ -1,13 +1,14 @@
 # TileLang Stage 4 Mega-MoE（Ascend 950DT EP64 Decode）交接文檔
 
-> **交接日期**：2026-12-17  
-> **程式碼倉庫與分支**：獨立 worktree `D:\code\tilelang\tilelang-dev-worktree\mega-moe`，分支 `feat/mega-moe`（遠端 `origin = https://github.com/voidLitchi/tilelang.git`，最新驗證 commit **`9c6692e8`**）  
-> **最新真實 8 機 64 卡驗收數據**：[`transfer-pri/I6/2612170153/ep64_summary.md`](./ep64_real64_calibration_report.md) / [`ep64_results.json`](./ep64_results_2612170153.json)  
+> **交接日期**：2026-12-17（**2026-12-19 補充更新**：後續已落地 **選擇性首波 Early Dispatch URMA `E2`**，64 卡實測推進至 `T=96` RMSNorm **`210.28 us` max / `205.98 us` mean**、`SGLang+GLM` **`208.47 us` max / `204.02 us` mean**、`T=96 skew` **`252.58 us`**、`T=192` **`376.12 us`**；並新增 v4 指令級流水採集系統與證偽 P0-1/P0-2 尾部微調〔見 `I6/2612191845`〕。最新測試、泛化驗證與流水採集用法請直接參閱 [`../TESTING_AND_PROFILING_GUIDE.md`](../TESTING_AND_PROFILING_GUIDE.md)。）  
+> **程式碼倉庫與分支**：獨立 worktree `D:\code\tilelang\tilelang-dev-worktree\mega-moe`，分支 `feat/mega-moe`（遠端 `origin = https://github.com/voidLitchi/tilelang.git`；入網精簡版在分支 `feat/mega-moe-stage4-clean`）  
 > **核心檔案**：
 > - Python Kernel 與 JIT 建構：[`tilelang_mega_moe_stage4.py`](../tilelang_mega_moe_stage4.py)
 > - 通信 / 排程 / Combine Reduce / URMA C++ Header：[`mega_moe_stage4_comm.hpp`](../standalone_ops/mega_moe_stage4_comm.hpp)
-> - 2-lane HCOMM URMA 通道管理：[`urma_channels.cpp`](../standalone_ops/urma_channels.cpp)
+> - 2-lane HCOMM URMA 通道管理：[`tl_urma_channels.cpp`](../standalone_ops/tl_urma_channels.cpp)
+> - 驗證、泛化測試與流水採集總指南：[`TESTING_AND_PROFILING_GUIDE.md`](../TESTING_AND_PROFILING_GUIDE.md)
 > - 8 機 64 卡一鍵測試與自動報告：[`run_ep64_node.sh`](../run_ep64_node.sh)、[`bench_ep64_stage4.py`](../bench_ep64_stage4.py)、[`calibrate_proxy_from_ep64.py`](../calibrate_proxy_from_ep64.py)
+> - v4 指令級流水採集與離線分析：[`run_inst_prof.sh`](../run_inst_prof.sh)、[`bench_ep64_inst_prof.py`](../bench_ep64_inst_prof.py)、[`analyze_mega_moe_inst_profile.py`](../analyze_mega_moe_inst_profile.py)
 > - 單機 8 卡 EP64 代理建模腳本：[`stage4_ep64_proxy_bench.py`](../stage4_ep64_proxy_bench.py)
 
 ---

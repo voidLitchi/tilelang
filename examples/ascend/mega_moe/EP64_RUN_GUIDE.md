@@ -2,6 +2,8 @@
 
 本指南用於在**已能拉起多機 SGLang 整網的昇騰 950 Docker 容器**內，用最少步驟完成 TileLang Stage 4 Mega-MoE 的 **8 機 64 卡精度、性能對比（vs DeepGEMM-Ascend）及 5 階段硬體 cycle 拆解**。
 
+> 完整的單機泛化驗證、64 卡消融與 **v4 指令級流水採集（`run_inst_prof.sh` / `analyze_mega_moe_inst_profile.py`）**說明，請參見 [`TESTING_AND_PROFILING_GUIDE.md`](./TESTING_AND_PROFILING_GUIDE.md)。
+
 ---
 
 ## 第 1 步：拉取最新代碼
@@ -66,9 +68,9 @@ NODE_RANK=7 MASTER_ADDR=<Node0_IP> bash examples/ascend/mega_moe/run_ep64_node.s
 
 測試結束後，**只需將 Node 0 容器內產出的以下 2 個文件帶回即可**（預設位於 `examples/ascend/mega_moe/ep64_out/`）：
 
-1. **`ep64_results.json`**：完整 64 卡 JSON 數據，包含：
-   - **主規格 `T=96 (B=16, s=6), E=576 (E_local=9)`**：`TL URMA+Sentinel` / `TL MTE+Sentinel` / `TL MTE NoSentinel` vs `AscendC DeepGEMM`（bit-exact `neq`、4 次確定性、FP32 參考精度、64 卡 max/mean/min 時延與 `aic_mad`）
-   - **GLM / SGLang 模式**：`GLM soft_clamp=True`、`SGLang post_scale=2.5 + soft_clamp`（全有效路由 + 含 `-1` masked 路由）
+1. **`ep64_results.json`**：完整 64 卡 JSON 數據（共 21 組變體），包含：
+   - **主規格 `T=96 (B=16, s=6), E=576 (E_local=9)`**：`TL E0 (URMA+Sent)` / **`TL E2 (URMA+Sent + 選擇性首波 Dispatch URMA，推薦)`** / 實驗性尾部消融 `E2+P0-1/P0-2` / `TL MTE+Sent` / `TL MTE NoSent` vs `AscendC DeepGEMM`（bit-exact `neq`、多次確定性、FP32 參考精度、64 卡 max/mean/min 時延與 `aic_mad`）
+   - **GLM / SGLang 模式**：`GLM soft_clamp=True`、`SGLang post_scale=2.5 + soft_clamp`（含 `E0` / `E2` 與 `-1` masked 路由）
    - **負載不均與泛化規格**：`T=96 skew (Zipf p=1.1)` 及 `T=4, 16, 24, 192`
    - **單機代理建模校準數據**：真實 64 卡 5 階段硬體 cycle 拆解（`T_meta` / `T_first_wave_wait` / `T_compute_main` / `T_aiv0_weights` / `T_tail_comm` / `T_final_reduce` / `T_cleanup`）
 2. **`ep64_summary.md`**：自動生成的 Markdown 總結表（可順帶附上 `ep64_node0.log`）。
@@ -91,5 +93,11 @@ NODE_RANK=7 MASTER_ADDR=<Node0_IP> bash examples/ascend/mega_moe/run_ep64_node.s
    - 若容器內僅有 MTE 版 `deep_gemm`，腳本與 `ep64_summary.md` 會明確標註 `AscendC_DeepGEMM (MTE)`，並同時輸出 **同路徑 MTE-vs-MTE** 與 **URMA-vs-URMA（對標 B09 URMA AscendC 基線 `220.83 us max / 212.07 us mean`）** 兩組對照，避免跨通信模式誤判。
 4. **只想跑快一點（跳過 `T=192` 或跳過 AscendC 對比）**：
    - 傳入 `EXTRA_ARGS="--no-t192"`（或 `--skip-ascendc`）即可。
-5. **若希望先離線編譯好 9 個 kernel 再佔卡跑（減少 8 機同步等待 ~60 秒）**：
+5. **若希望先離線編譯好全部 EP64 kernel 再佔卡跑（減少 8 機同步等待）**：
    - 在各節點先執行 `bash examples/ascend/mega_moe/run_ep64_node.sh --precompile`，再執行第 3 步。
+6. **避免共享 NFS `SIGBUS` 或 `/tmp` 空間耗盡導致 `msprof` 報 `No unique kernel matching 'kernel'`**：
+   - 在啟動前將 `TILELANG_CACHE_DIR` 與 `TMPDIR` 同時設為節點本地剩餘空間充足的目錄（例如 `export TILELANG_CACHE_DIR=/home/$USER/tl_local_cache TMPDIR=/home/$USER/tl_local_tmp`）。
+7. **異常退出後完整清理殘留進程**：
+   - 8 機分別執行 `pkill -9 -f "bench_ep64_stage4\.py|bench_ep64_inst_prof\.py|run_ep64_node\.sh|run_inst_prof\.sh|msprof" || true`，再以 `npu-smi info` 確認無殘留 NPU 進程。
+8. **指令級流水採集（Perfetto / CSV）**：
+   - 使用 `NODE_RANK=0 MASTER_ADDR=<Node0_IP> bash examples/ascend/mega_moe/run_inst_prof.sh --sync-mode 0 --tokens 96 --mode uniform --dispatch-urma --dispatch-urma-experts 2 --compare-unprof`，詳見 [`TESTING_AND_PROFILING_GUIDE.md`](./TESTING_AND_PROFILING_GUIDE.md)。
