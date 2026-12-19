@@ -197,6 +197,8 @@ def _run_worker(local_rank: int, args):
         combine_urma=combine_urma,
         dispatch_urma=dispatch_urma,
         dispatch_urma_experts=disp_experts,
+        opt_tail_comb=bool(args.opt_tail_comb),
+        opt_reduce_steal=bool(args.opt_reduce_steal),
         use_sentinel_combine=use_sentinel,
     )
 
@@ -449,6 +451,8 @@ def main():
     p.add_argument("--no-combine-urma", dest="combine_urma", action="store_false")
     p.add_argument("--dispatch-urma", action="store_true", default=False)
     p.add_argument("--dispatch-urma-experts", type=int, default=0, help="0=all, 2=recommended EP64 E2.")
+    p.add_argument("--opt-tail-comb", action="store_true", default=False, help="Enable P0-1 Combine URMA burst + immediate block-end submit.")
+    p.add_argument("--opt-reduce-steal", action="store_true", default=False, help="Enable P0-2 64-AIV dynamic token work-stealing in combine_reduce_final.")
     p.add_argument("--sglang", action="store_true", default=False)
     p.add_argument("--post-scale", type=float, default=2.5)
     p.add_argument("--compare-unprof", action="store_true", default=False, help="Measure unprof baseline for overhead %.")
@@ -499,6 +503,8 @@ def main():
                 combine_urma=combine_urma,
                 dispatch_urma=dispatch_urma,
                 dispatch_urma_experts=args.dispatch_urma_experts if dispatch_urma else 0,
+                opt_tail_comb=bool(args.opt_tail_comb),
+                opt_reduce_steal=bool(args.opt_reduce_steal),
                 use_sentinel_combine=bool(combine_urma or num_ranks > 8),
                 enable_inst_prof=True,
                 prof_sync_mode=args.sync_mode,
