@@ -423,9 +423,11 @@ def _run_worker(local_rank: int, args):
             cmd.append("--events-csv")
         subprocess.run(cmd, check=True)
 
+    if is_dist:
+        dist.barrier(group)
     if urma_mgr is not None:
         urma_mgr.destroy()
-    if raw_handle is not None:
+    if raw_handle is not None and hasattr(raw_handle, "destroy"):
         raw_handle.destroy()
     if is_dist:
         dist.barrier(group)
