@@ -146,7 +146,7 @@ OUT_DIR="${OUT_DIR:-${SCRIPT_DIR}/ep64_out}"
 mkdir -p "${OUT_DIR}"
 
 if [[ "${MODE}" == "precompile" ]]; then
-  echo "=== [EP64 PRECOMPILE] Offline CPU compile of all 9 EP64 kernels -> ${TILELANG_CACHE_DIR} ==="
+  echo "=== [EP64 PRECOMPILE] Offline CPU compile of all EP64 kernels (zero NPU) -> ${TILELANG_CACHE_DIR} ==="
   TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -u "${SCRIPT_DIR}/bench_ep64_stage4.py" \
     --num-nodes "${NNODES}" \
     --local-world-size "${LOCAL_WORLD_SIZE}" \

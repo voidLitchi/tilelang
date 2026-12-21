@@ -981,6 +981,26 @@ def worker(local_rank: int, args):
     dist.destroy_process_group()
 
 
+def _precompile_one_spec(name: str, kw: dict, num_ranks: int, E: int, SH: int, K: int, H: int, I: int):
+    from tvm.target import Target
+
+    ts = time.time()
+    cap_v = kw["cap"]
+    bkw = {k: v for k, v in kw.items() if k != "cap"}
+    with Target("ascend"):
+        _, lay = build_mega_moe_stage4(
+            num_ranks=num_ranks,
+            num_experts=E,
+            num_shared_experts=SH,
+            num_max_tokens_per_rank=cap_v,
+            num_topk=K,
+            hidden=H,
+            intermediate_hidden=I,
+            **bkw,
+        )
+    return name, time.time() - ts, lay.num_aligned_bytes
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--node-rank", type=int, default=int(os.environ.get("NODE_RANK", os.environ.get("RANK", "0"))))
@@ -996,7 +1016,9 @@ def main():
     p.add_argument("--skip-ascendc", action="store_true", default=False,
                    help="Skip DeepGEMM AscendC comparison (only run TileLang variants + 5-stage trace).")
     p.add_argument("--precompile-only", action="store_true", default=False,
-                   help="Offline compile all 9 EP64 TileLang variants with Target('ascend') without touching any NPU.")
+                   help="Offline compile all EP64 TileLang variants with Target('ascend') without touching any NPU.")
+    p.add_argument("--jobs", type=int, default=min(8, max(1, (os.cpu_count() or 4) // 4)),
+                   help="Parallel CPU worker processes for --precompile-only (default: min(8, nproc//4)).")
     p.add_argument("--output-json", type=str, default=str(_THIS_DIR / "ep64_results.json"))
     args = p.parse_args()
     if args.precompile_only:
@@ -1043,17 +1065,32 @@ def main():
                 ("urma_du2_h123_192", dict(cap=192, has_rms_norm=True, low_latency=True, combine_urma=True, dispatch_urma=True, dispatch_urma_experts=2, opt_stream_e0=True, opt_early_e0=True,  opt_disp_prio=True,  use_sentinel_combine=True, soft_clamp=False, shared_routed_post_scale=None, trace_offset_bytes=0))
             )
         t0 = time.time()
-        with Target("ascend"):
-            for name, kw in specs:
-                ts = time.time()
-                cap_v = kw["cap"]
-                bkw = {k: v for k, v in kw.items() if k != "cap"}
-                _, lay = build_mega_moe_stage4(
-                    num_ranks=num_ranks, num_experts=E, num_shared_experts=SH,
-                    num_max_tokens_per_rank=cap_v, num_topk=K, hidden=H, intermediate_hidden=I,
-                    **bkw,
-                )
-                print(f"[PRECOMPILE] {name:<16s} OK in {time.time()-ts:5.2f}s (ws={lay.num_aligned_bytes:,} B)", flush=True)
+        ensure_urma_lib()
+        jobs = max(1, int(args.jobs))
+        print(f"[PRECOMPILE] Compiling {len(specs)} EP64 variants (jobs={jobs}, zero NPU) -> {os.environ.get('TILELANG_CACHE_DIR')}", flush=True)
+        if jobs == 1:
+            with Target("ascend"):
+                for name, kw in specs:
+                    ts = time.time()
+                    cap_v = kw["cap"]
+                    bkw = {k: v for k, v in kw.items() if k != "cap"}
+                    _, lay = build_mega_moe_stage4(
+                        num_ranks=num_ranks, num_experts=E, num_shared_experts=SH,
+                        num_max_tokens_per_rank=cap_v, num_topk=K, hidden=H, intermediate_hidden=I,
+                        **bkw,
+                    )
+                    print(f"[PRECOMPILE] {name:<22s} OK in {time.time()-ts:5.2f}s (ws={lay.num_aligned_bytes:,} B)", flush=True)
+        else:
+            from concurrent.futures import ProcessPoolExecutor, as_completed
+
+            with ProcessPoolExecutor(max_workers=jobs) as ex:
+                futs = {
+                    ex.submit(_precompile_one_spec, name, kw, num_ranks, E, SH, K, H, I): name
+                    for name, kw in specs
+                }
+                for fut in as_completed(futs):
+                    name, dt, ws_bytes = fut.result()
+                    print(f"[PRECOMPILE] {name:<22s} OK in {dt:5.2f}s (ws={ws_bytes:,} B)", flush=True)
         print(f"[PRECOMPILE] All {len(specs)} EP64 variants cached in {time.time()-t0:.2f}s -> {os.environ.get('TILELANG_CACHE_DIR')}", flush=True)
         return
     mp.spawn(worker, args=(args,), nprocs=args.local_world_size, join=True)
