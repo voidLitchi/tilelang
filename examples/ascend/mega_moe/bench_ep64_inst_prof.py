@@ -202,6 +202,9 @@ def _run_worker(local_rank: int, args):
         opt_stream_e0=bool(args.opt_stream_e0),
         opt_early_e0=bool(args.opt_early_e0),
         opt_disp_prio=bool(args.opt_disp_prio),
+        opt_disp_pipe=bool(args.opt_disp_pipe),
+        opt_w1_preload=bool(args.opt_w1_preload),
+        opt_meta_urma=bool(args.opt_meta_urma),
         use_sentinel_combine=use_sentinel,
     )
 
@@ -459,6 +462,9 @@ def main():
     p.add_argument("--opt-stream-e0", action="store_true", default=False, help="Enable H1 streaming atomic gather for e=0.")
     p.add_argument("--opt-early-e0", action="store_true", default=False, help="Enable H2 early e=0 AIV0/AIC release + W1 UB preload (requires --opt-stream-e0).")
     p.add_argument("--opt-disp-prio", action="store_true", default=False, help="Enable H3 credit-aware Dispatch Pull prioritization over L2 wait.")
+    p.add_argument("--opt-disp-pipe", action="store_true", default=False, help="Enable D1 3-stage software-pipelined Dispatch Pull + batched Dispatch URMA doorbell.")
+    p.add_argument("--opt-w1-preload", action="store_true", default=False, help="Enable D2 decoupled speculative W1 UB preload on 24 e=0 Wave-1 AIV0 cores.")
+    p.add_argument("--opt-meta-urma", action="store_true", default=False, help="Enable D3A URMA RDMA Write metadata replacing cross-node SIMT UBMEM scalar stores.")
     p.add_argument("--sglang", action="store_true", default=False)
     p.add_argument("--post-scale", type=float, default=2.5)
     p.add_argument("--compare-unprof", action="store_true", default=False, help="Measure unprof baseline for overhead %.")
@@ -485,7 +491,14 @@ def main():
             else ("_h12" if (args.opt_stream_e0 and args.opt_early_e0)
                   else ("_h1" if args.opt_stream_e0 else ("_h3" if args.opt_disp_prio else "")))
         )
-        args.out_dir = str(_THIS_DIR / f"inst_prof_v4_{suffix}{du_tag}{h_tag}")
+        d_tag = ""
+        if args.opt_disp_pipe:
+            d_tag += "_d1"
+        if args.opt_w1_preload:
+            d_tag += "_d2"
+        if args.opt_meta_urma:
+            d_tag += "_d3"
+        args.out_dir = str(_THIS_DIR / f"inst_prof_v4_{suffix}{du_tag}{h_tag}{d_tag}")
 
     if args.precompile_only:
         from tvm.target import Target
@@ -519,6 +532,9 @@ def main():
                 opt_stream_e0=bool(args.opt_stream_e0),
                 opt_early_e0=bool(args.opt_early_e0),
                 opt_disp_prio=bool(args.opt_disp_prio),
+                opt_disp_pipe=bool(args.opt_disp_pipe),
+                opt_w1_preload=bool(args.opt_w1_preload),
+                opt_meta_urma=bool(args.opt_meta_urma),
                 use_sentinel_combine=bool(combine_urma or num_ranks > 8),
                 enable_inst_prof=True,
                 prof_sync_mode=args.sync_mode,

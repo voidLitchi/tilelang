@@ -224,6 +224,7 @@ class Stage4WorkspaceLayout:
     hidden: int
     intermediate_hidden: int
     dispatch_urma: bool = False
+    meta_urma: bool = False
     enable_inst_prof: bool = False
 
     def __post_init__(self):
@@ -325,6 +326,31 @@ class Stage4WorkspaceLayout:
             self.dispatch_recv_bytes = 0
             self.off_dispatch_urma_send = 0
             self.off_dispatch_urma_recv = 0
+        self.meta_num_banks = 2
+        self.meta_chunk_bytes = 512
+        self.meta_chunk0_cap = 55
+        self.meta_chunk_n_cap = 63
+        if self.meta_urma:
+            e_loc = self.num_experts // self.num_ranks
+            self.meta_max_peer_routes = self.num_max_tokens_per_rank * min(self.num_topk, e_loc)
+            self.meta_max_chunks = (
+                1
+                if self.meta_max_peer_routes <= self.meta_chunk0_cap
+                else 1 + _cdiv(self.meta_max_peer_routes - self.meta_chunk0_cap, self.meta_chunk_n_cap)
+            )
+            self.meta_slot_bytes = self.meta_max_chunks * self.meta_chunk_bytes
+            self.off_meta_urma_send = alloc(self.num_ranks * self.meta_slot_bytes, 1, K_BUF_ALIGN_BYTES)
+            self.off_meta_urma_recv = alloc(
+                self.meta_num_banks * self.num_ranks * self.meta_slot_bytes, 1, K_BUF_ALIGN_BYTES
+            )
+            self.off_meta_pack_ready = alloc(self.num_ranks, K_L2_SECTOR_BYTES)
+        else:
+            self.meta_max_peer_routes = 0
+            self.meta_max_chunks = 0
+            self.meta_slot_bytes = 0
+            self.off_meta_urma_send = 0
+            self.off_meta_urma_recv = 0
+            self.off_meta_pack_ready = 0
         self.num_aligned_bytes = _aligned(off, 2 * 1024 * 1024)
         self.prof_num_roles = PROF_NUM_ROLES
         self.prof_num_blocks = K_NUM_AI_CORES
@@ -722,6 +748,9 @@ def build_mega_moe_stage4(
     opt_stream_e0: bool = False,
     opt_early_e0: bool = False,
     opt_disp_prio: bool = False,
+    opt_disp_pipe: bool = False,
+    opt_w1_preload: bool = False,
+    opt_meta_urma: bool = False,
     early_shared_l2: bool = False,
     rms_sentinel_half_db: bool = True,
     trace_offset_bytes: int = 0,
@@ -783,6 +812,7 @@ def build_mega_moe_stage4(
         hidden=hidden,
         intermediate_hidden=intermediate_hidden,
         dispatch_urma=dispatch_urma,
+        meta_urma=opt_meta_urma,
         enable_inst_prof=enable_inst_prof,
     )
 
@@ -844,6 +874,9 @@ def build_mega_moe_stage4(
         f"#define TL_S4_OPT_STREAM_E0 {1 if opt_stream_e0 else 0}\n"
         f"#define TL_S4_OPT_EARLY_E0 {1 if opt_early_e0 else 0}\n"
         f"#define TL_S4_OPT_DISP_PRIO {1 if opt_disp_prio else 0}\n"
+        f"#define TL_S4_OPT_DISP_PIPE {1 if opt_disp_pipe else 0}\n"
+        f"#define TL_S4_OPT_W1_PRELOAD {1 if opt_w1_preload else 0}\n"
+        f"#define TL_S4_OPT_META_URMA {1 if opt_meta_urma else 0}\n"
         f"#define TL_S4_EARLY_SHARED_L2 {1 if early_shared_l2 else 0}\n"
         f"#define TL_S4_RMS_SENTINEL_HALF_DB {1 if rms_sentinel_half_db else 0}\n"
         f"#define TL_S4_TRACE_OFFSET {int(trace_offset_bytes)}ull\n"
@@ -1594,6 +1627,18 @@ def build_mega_moe_stage4(
                                 block_idx,
                                 T.address_of(v0_stages[0]),
                             )
+                        if opt_w1_preload and low_latency:
+                            num_routed_m_blks = T.call_extern(
+                                "int32",
+                                "tl_mega_s4::aiv0_w1_preload_wait",
+                                T.address_of(ws_u8[0]),
+                                T.address_of(aiv0_st[0]),
+                                T.address_of(w1_nz[0, 0, 0]),
+                                num_tokens,
+                                rank_idx,
+                                block_idx,
+                                T.address_of(v0_stages[0]),
+                            )
                         v0_has_task = T.alloc_var("int32", init=1)
                         v0_task_idx = T.alloc_var("int32", init=0)
 
@@ -1802,6 +1847,30 @@ def build_mega_moe_stage4(
                                     block_idx,
                                     rank_idx,
                                     urma_channels_addr,
+                                )
+                        elif opt_meta_urma:
+                            if enable_inst_prof:
+                                T.call_extern(
+                                    "handle",
+                                    "tl_mega_s4::aiv1_init",
+                                    T.address_of(ws_u8[0]),
+                                    T.address_of(peer_offsets[0]),
+                                    T.address_of(aiv1_st[0]),
+                                    num_tokens,
+                                    block_idx,
+                                    rank_idx,
+                                    T.address_of(aiv1_prof[0]),
+                                )
+                            else:
+                                T.call_extern(
+                                    "handle",
+                                    "tl_mega_s4::aiv1_init",
+                                    T.address_of(ws_u8[0]),
+                                    T.address_of(peer_offsets[0]),
+                                    T.address_of(aiv1_st[0]),
+                                    num_tokens,
+                                    block_idx,
+                                    rank_idx,
                                 )
                         else:
                             if enable_inst_prof:
