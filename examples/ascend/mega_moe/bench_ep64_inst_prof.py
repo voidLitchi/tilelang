@@ -199,6 +199,9 @@ def _run_worker(local_rank: int, args):
         dispatch_urma_experts=disp_experts,
         opt_tail_comb=bool(args.opt_tail_comb),
         opt_reduce_steal=bool(args.opt_reduce_steal),
+        opt_stream_e0=bool(args.opt_stream_e0),
+        opt_early_e0=bool(args.opt_early_e0),
+        opt_disp_prio=bool(args.opt_disp_prio),
         use_sentinel_combine=use_sentinel,
     )
 
@@ -453,6 +456,9 @@ def main():
     p.add_argument("--dispatch-urma-experts", type=int, default=0, help="0=all, 2=recommended EP64 E2.")
     p.add_argument("--opt-tail-comb", action="store_true", default=False, help="Enable P0-1 Combine URMA burst + immediate block-end submit.")
     p.add_argument("--opt-reduce-steal", action="store_true", default=False, help="Enable P0-2 64-AIV dynamic token work-stealing in combine_reduce_final.")
+    p.add_argument("--opt-stream-e0", action="store_true", default=False, help="Enable H1 streaming atomic gather for e=0.")
+    p.add_argument("--opt-early-e0", action="store_true", default=False, help="Enable H2 early e=0 AIV0/AIC release + W1 UB preload (requires --opt-stream-e0).")
+    p.add_argument("--opt-disp-prio", action="store_true", default=False, help="Enable H3 credit-aware Dispatch Pull prioritization over L2 wait.")
     p.add_argument("--sglang", action="store_true", default=False)
     p.add_argument("--post-scale", type=float, default=2.5)
     p.add_argument("--compare-unprof", action="store_true", default=False, help="Measure unprof baseline for overhead %.")
@@ -474,7 +480,12 @@ def main():
     if not args.out_dir:
         suffix = "pipesync" if args.sync_mode else "overlap"
         du_tag = f"_du{args.dispatch_urma_experts}" if args.dispatch_urma else ""
-        args.out_dir = str(_THIS_DIR / f"inst_prof_v4_{suffix}{du_tag}")
+        h_tag = (
+            "_h123" if (args.opt_stream_e0 and args.opt_early_e0 and args.opt_disp_prio)
+            else ("_h12" if (args.opt_stream_e0 and args.opt_early_e0)
+                  else ("_h1" if args.opt_stream_e0 else ("_h3" if args.opt_disp_prio else "")))
+        )
+        args.out_dir = str(_THIS_DIR / f"inst_prof_v4_{suffix}{du_tag}{h_tag}")
 
     if args.precompile_only:
         from tvm.target import Target
@@ -505,6 +516,9 @@ def main():
                 dispatch_urma_experts=args.dispatch_urma_experts if dispatch_urma else 0,
                 opt_tail_comb=bool(args.opt_tail_comb),
                 opt_reduce_steal=bool(args.opt_reduce_steal),
+                opt_stream_e0=bool(args.opt_stream_e0),
+                opt_early_e0=bool(args.opt_early_e0),
+                opt_disp_prio=bool(args.opt_disp_prio),
                 use_sentinel_combine=bool(combine_urma or num_ranks > 8),
                 enable_inst_prof=True,
                 prof_sync_mode=args.sync_mode,
