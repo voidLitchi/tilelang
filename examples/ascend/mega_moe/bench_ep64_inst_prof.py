@@ -199,6 +199,11 @@ def _run_worker(local_rank: int, args):
         dispatch_urma_experts=disp_experts,
         opt_tail_comb=bool(args.opt_tail_comb),
         opt_reduce_steal=bool(args.opt_reduce_steal),
+        opt_hybrid_sharded_reduce=bool(args.opt_hybrid_sharded_reduce),
+        opt_scalar_disp_pub=bool(args.opt_scalar_disp_pub),
+        opt_coop_disp_aiv0=int(args.opt_coop_disp_aiv0),
+        opt_coop_disp_blks=int(args.opt_coop_disp_blks),
+        opt_coop_w1_preload=bool(args.opt_coop_w1_preload),
         opt_stream_e0=bool(args.opt_stream_e0),
         opt_early_e0=bool(args.opt_early_e0),
         opt_disp_prio=bool(args.opt_disp_prio),
@@ -459,6 +464,11 @@ def main():
     p.add_argument("--dispatch-urma-experts", type=int, default=0, help="0=all, 2=recommended EP64 E2.")
     p.add_argument("--opt-tail-comb", action="store_true", default=False, help="Enable P0-1 Combine URMA burst + immediate block-end submit.")
     p.add_argument("--opt-reduce-steal", action="store_true", default=False, help="Enable P0-2 64-AIV dynamic token work-stealing in combine_reduce_final.")
+    p.add_argument("--opt-hybrid-sharded-reduce", action="store_true", default=False, help="Enable 8-shard atomic dynamic tail reduce for RMSNorm (T>64).")
+    p.add_argument("--opt-scalar-disp-pub", action="store_true", default=False, help="Enable B1 scalar kDispatched publication.")
+    p.add_argument("--opt-coop-disp-aiv0", type=int, default=0, help="Number of idle AIV0 cores joining first-wave Coop Dispatch (e.g. 16 or 23).")
+    p.add_argument("--opt-coop-disp-blks", type=int, default=0, help="Number of first-wave blocks for Coop Dispatch (0=all first-wave blks, 1=Blk 0 only).")
+    p.add_argument("--opt-coop-w1-preload", action="store_true", default=False, help="Enable FP4-only W1 UB preload on idle Coop AIV0 cores during prefix wait.")
     p.add_argument("--opt-stream-e0", action="store_true", default=False, help="Enable H1 streaming atomic gather for e=0.")
     p.add_argument("--opt-early-e0", action="store_true", default=False, help="Enable H2 early e=0 AIV0/AIC release + W1 UB preload (requires --opt-stream-e0).")
     p.add_argument("--opt-disp-prio", action="store_true", default=False, help="Enable H3 credit-aware Dispatch Pull prioritization over L2 wait.")
@@ -529,6 +539,11 @@ def main():
                 dispatch_urma_experts=args.dispatch_urma_experts if dispatch_urma else 0,
                 opt_tail_comb=bool(args.opt_tail_comb),
                 opt_reduce_steal=bool(args.opt_reduce_steal),
+                opt_hybrid_sharded_reduce=bool(args.opt_hybrid_sharded_reduce),
+                opt_scalar_disp_pub=bool(args.opt_scalar_disp_pub),
+                opt_coop_disp_aiv0=int(args.opt_coop_disp_aiv0),
+                opt_coop_disp_blks=int(args.opt_coop_disp_blks),
+                opt_coop_w1_preload=bool(args.opt_coop_w1_preload),
                 opt_stream_e0=bool(args.opt_stream_e0),
                 opt_early_e0=bool(args.opt_early_e0),
                 opt_disp_prio=bool(args.opt_disp_prio),

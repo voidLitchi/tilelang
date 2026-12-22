@@ -745,6 +745,11 @@ def build_mega_moe_stage4(
     opt_aiv0_prereduce: bool = True,
     opt_tail_comb: bool = False,
     opt_reduce_steal: bool = False,
+    opt_hybrid_sharded_reduce: bool = False,
+    opt_scalar_disp_pub: bool = False,
+    opt_coop_disp_aiv0: int = 0,
+    opt_coop_disp_blks: int = 0,
+    opt_coop_w1_preload: bool = False,
     opt_stream_e0: bool = False,
     opt_early_e0: bool = False,
     opt_disp_prio: bool = False,
@@ -871,6 +876,11 @@ def build_mega_moe_stage4(
         f"#define TL_S4_OPT_AIV0_PREREDUCE {1 if opt_aiv0_prereduce else 0}\n"
         f"#define TL_S4_OPT_TAIL_COMB {1 if opt_tail_comb else 0}\n"
         f"#define TL_S4_OPT_REDUCE_STEAL {1 if opt_reduce_steal else 0}\n"
+        f"#define TL_S4_OPT_HYBRID_SHARDED_REDUCE {1 if opt_hybrid_sharded_reduce else 0}\n"
+        f"#define TL_S4_OPT_SCALAR_DISP_PUB {1 if opt_scalar_disp_pub else 0}\n"
+        f"#define TL_S4_OPT_COOP_DISP_AIV0 {int(opt_coop_disp_aiv0)}\n"
+        f"#define TL_S4_OPT_COOP_DISP_BLKS {int(opt_coop_disp_blks)}\n"
+        f"#define TL_S4_OPT_COOP_W1_PRELOAD {1 if opt_coop_w1_preload else 0}\n"
         f"#define TL_S4_OPT_STREAM_E0 {1 if opt_stream_e0 else 0}\n"
         f"#define TL_S4_OPT_EARLY_E0 {1 if opt_early_e0 else 0}\n"
         f"#define TL_S4_OPT_DISP_PRIO {1 if opt_disp_prio else 0}\n"
@@ -1639,6 +1649,34 @@ def build_mega_moe_stage4(
                                 block_idx,
                                 T.address_of(v0_stages[0]),
                             )
+                        if opt_coop_disp_aiv0 > 0 and low_latency:
+                            if combine_urma and dispatch_urma:
+                                num_routed_m_blks = T.call_extern(
+                                    "int32",
+                                    "tl_mega_s4::aiv0_coop_disp_prepare",
+                                    T.address_of(ws_u8[0]),
+                                    T.address_of(peer_offsets[0]),
+                                    T.address_of(aiv0_st[0]),
+                                    T.address_of(w1_nz[0, 0, 0]),
+                                    num_tokens,
+                                    rank_idx,
+                                    block_idx,
+                                    T.address_of(v0_stages[0]),
+                                    urma_channels_addr,
+                                )
+                            else:
+                                num_routed_m_blks = T.call_extern(
+                                    "int32",
+                                    "tl_mega_s4::aiv0_coop_disp_prepare",
+                                    T.address_of(ws_u8[0]),
+                                    T.address_of(peer_offsets[0]),
+                                    T.address_of(aiv0_st[0]),
+                                    T.address_of(w1_nz[0, 0, 0]),
+                                    num_tokens,
+                                    rank_idx,
+                                    block_idx,
+                                    T.address_of(v0_stages[0]),
+                                )
                         v0_has_task = T.alloc_var("int32", init=1)
                         v0_task_idx = T.alloc_var("int32", init=0)
 
