@@ -20,14 +20,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 MODE="run"
+IS_FULL_SPEC="0"
 PASSTHROUGH=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check)      MODE="check"; shift ;;
     --precompile) MODE="precompile"; shift ;;
+    --full-spec)  IS_FULL_SPEC="1"; PASSTHROUGH+=("$1"); shift ;;
     *)            PASSTHROUGH+=("$1"); shift ;;
   esac
 done
+if [[ " ${EXTRA_ARGS:-} " == *" --full-spec "* ]]; then
+  IS_FULL_SPEC="1"
+fi
 
 # 1. Auto-source CANN if ASCEND_HOME_PATH is not already configured in the SGLang container
 if [[ -z "${ASCEND_HOME_PATH:-}" ]] || [[ ! -x "${ASCEND_HOME_PATH}/bin/bisheng" ]]; then
@@ -161,11 +166,18 @@ if [[ -z "${MASTER_ADDR}" ]]; then
   exit 1
 fi
 
-OUT_JSON="${OUT_JSON:-${OUT_DIR}/ep64_results.json}"
-OUT_MD="${OUT_MD:-${OUT_DIR}/ep64_summary.md}"
-LOG_FILE="${OUT_DIR}/ep64_node${NODE_RANK}.log"
+if [[ "${IS_FULL_SPEC}" == "1" ]]; then
+  OUT_JSON="${OUT_JSON:-${OUT_DIR}/ep64_full_spec_results.json}"
+  OUT_MD="${OUT_MD:-${OUT_DIR}/ep64_full_spec_summary.md}"
+  OUT_CSV="${OUT_DIR}/ep64_full_spec_results.csv"
+  LOG_FILE="${OUT_DIR}/ep64_full_spec_node${NODE_RANK}.log"
+else
+  OUT_JSON="${OUT_JSON:-${OUT_DIR}/ep64_results.json}"
+  OUT_MD="${OUT_MD:-${OUT_DIR}/ep64_summary.md}"
+  LOG_FILE="${OUT_DIR}/ep64_node${NODE_RANK}.log"
+fi
 
-echo "=== [EP64 RUN] node_rank=${NODE_RANK}/${NNODES} master=${MASTER_ADDR}:${MASTER_PORT} host=$(hostname) ==="
+echo "=== [EP64 RUN] node_rank=${NODE_RANK}/${NNODES} master=${MASTER_ADDR}:${MASTER_PORT} host=$(hostname) full_spec=${IS_FULL_SPEC} ==="
 echo "    out_json=${OUT_JSON} | log=${LOG_FILE}"
 
 # shellcheck disable=SC2086
@@ -180,21 +192,32 @@ python3 -u "${SCRIPT_DIR}/bench_ep64_stage4.py" \
   "${PASSTHROUGH[@]}" 2>&1 | tee "${LOG_FILE}"
 
 if [[ "${NODE_RANK}" == "0" ]] && [[ -f "${OUT_JSON}" ]]; then
-  echo ""
-  echo "=== [EP64 SUMMARY] Generating Markdown report -> ${OUT_MD} ==="
-  _PROXY_ARGS=()
-  if [[ -f "${SCRIPT_DIR}/ep64_proxy_baseline_8card.json" ]]; then
-    _PROXY_ARGS=(--proxy-json "${SCRIPT_DIR}/ep64_proxy_baseline_8card.json")
+  if [[ "${IS_FULL_SPEC}" == "1" ]]; then
+    echo ""
+    echo "====================================================================="
+    echo "DONE (FULL-SPEC 15-Shape RMSNorm)! Files on Node 0:"
+    echo "  1) ${OUT_JSON}"
+    echo "  2) ${OUT_MD}"
+    echo "  3) ${OUT_CSV}"
+    echo "  (optional full log: ${LOG_FILE})"
+    echo "====================================================================="
+  else
+    echo ""
+    echo "=== [EP64 SUMMARY] Generating Markdown report -> ${OUT_MD} ==="
+    _PROXY_ARGS=()
+    if [[ -f "${SCRIPT_DIR}/ep64_proxy_baseline_8card.json" ]]; then
+      _PROXY_ARGS=(--proxy-json "${SCRIPT_DIR}/ep64_proxy_baseline_8card.json")
+    fi
+    python3 "${SCRIPT_DIR}/calibrate_proxy_from_ep64.py" \
+      --ep64-json "${OUT_JSON}" \
+      "${_PROXY_ARGS[@]}" \
+      --out-md "${OUT_MD}"
+    echo ""
+    echo "====================================================================="
+    echo "DONE! Please send back these 2 files from Node 0:"
+    echo "  1) ${OUT_JSON}"
+    echo "  2) ${OUT_MD}"
+    echo "  (optional full log: ${LOG_FILE})"
+    echo "====================================================================="
   fi
-  python3 "${SCRIPT_DIR}/calibrate_proxy_from_ep64.py" \
-    --ep64-json "${OUT_JSON}" \
-    "${_PROXY_ARGS[@]}" \
-    --out-md "${OUT_MD}"
-  echo ""
-  echo "====================================================================="
-  echo "DONE! Please send back these 2 files from Node 0:"
-  echo "  1) ${OUT_JSON}"
-  echo "  2) ${OUT_MD}"
-  echo "  (optional full log: ${LOG_FILE})"
-  echo "====================================================================="
 fi
