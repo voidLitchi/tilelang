@@ -556,42 +556,44 @@ def write_imbalance_reports(results: dict, out_json: Path) -> tuple[Path, Path]:
         "## 1. End-to-End Latency vs Load Imbalance",
         "",
     ]
-    header = ["Case", "max_e (xMean)", "max_rank_tok (xMean)", "mblk256_max (avg)"]
-    align = [":---", "---:", "---:", "---:"]
+    header = ["Case", "HotRank", "max_e (xMean)", "max_rank_tok (xMean)", "mblk256 (avg)"]
+    align = [":---", "---:", "---:", "---:", "---:"]
     for v in variants:
-        header.extend([f"{v} Max (us)", f"{v} Mean", f"{v} MAD%", f"{v} Check"])
-        align.extend(["---:", "---:", "---:", ":---"])
+        header.extend([f"{v} Max (us)", f"{v} Mean", f"{v} HotMAD%", f"{v} HotMFU% (TF)", f"{v} Check"])
+        align.extend(["---:", "---:", "---:", "---:", ":---"])
     if ac_mode != "SKIPPED":
-        header.extend([f"AC({ac_mode}) Max", "AC Mean"])
-        align.extend(["---:", "---:"])
+        header.extend([f"AC({ac_mode}) Max", "AC HotMAD%", "AC HotMFU%"])
+        align.extend(["---:", "---:", "---:"])
     md_lines.append("| " + " | ".join(header) + " |")
     md_lines.append("| " + " | ".join(align) + " |")
 
     csv_fields = [
-        "case", "T", "max_e", "max_e_ratio", "p95_e", "max_rank_tok", "max_rank_ratio",
+        "case", "T", "hot_rank", "max_e", "max_e_ratio", "p95_e", "max_rank_tok", "max_rank_ratio",
         "min_rank_tok", "max_mblks", "mean_mblks",
     ]
     for v in variants:
         csv_fields.extend([
             f"{v}_max_us", f"{v}_mean_us", f"{v}_min_us", f"{v}_spread_us",
+            f"{v}_hot_us", f"{v}_hot_aic_mad", f"{v}_hot_mfu", f"{v}_hot_tflops", f"{v}_hot_peak_tflops",
             f"{v}_r0_aic_mad", f"{v}_det", f"{v}_nan", f"{v}_neq_vs_ac",
             f"{v}_tr_meta", f"{v}_tr_fw_wait", f"{v}_tr_cmp", f"{v}_tr_aiv0_w",
             f"{v}_tr_tail_comm", f"{v}_tr_reduce", f"{v}_tr_tot",
         ])
     if ac_mode != "SKIPPED":
-        csv_fields.extend(["ac_max_us", "ac_mean_us"])
+        csv_fields.extend(["ac_max_us", "ac_mean_us", "ac_hot_aic_mad", "ac_hot_mfu", "ac_hot_tflops"])
 
     csv_rows = []
     for r in rows:
         st = r["routing_stats"]
         cols = [
             f"`{r['case']}`",
+            f"R{st.get('hot_rank', 0)}",
             f"{st['max_e']} (`{st['max_e_ratio']:.1f}x`)",
             f"**{st['max_rank_tok']}** (`{st['max_rank_ratio']:.2f}x`)",
             f"{st['max_mblks']} ({st['mean_mblks']:.1f})",
         ]
         crow = {
-            "case": r["case"], "T": meta["T"],
+            "case": r["case"], "T": meta["T"], "hot_rank": st.get("hot_rank", 0),
             "max_e": st["max_e"], "max_e_ratio": st["max_e_ratio"], "p95_e": st["p95_e"],
             "max_rank_tok": st["max_rank_tok"], "max_rank_ratio": st["max_rank_ratio"],
             "min_rank_tok": st["min_rank_tok"], "max_mblks": st["max_mblks"], "mean_mblks": st["mean_mblks"],
@@ -602,10 +604,16 @@ def write_imbalance_reports(results: dict, out_json: Path) -> tuple[Path, Path]:
             chk = f"det={vd['det_neq']},nan={vd['nan']}"
             if vd.get("neq_vs_ac", -1) >= 0:
                 chk += f",neq={vd['neq_vs_ac']}"
-            cols.extend([f"**{vd['max_us']:.2f}**", f"{vd['mean_us']:.2f}", f"{vd['r0_aic_mad']:.1f}%", chk])
+            h_mad = vd.get("hot_aic_mad", vd["r0_aic_mad"])
+            h_mfu = vd.get("hot_mfu", 0.0)
+            h_tf = vd.get("hot_tflops", 0.0)
+            cols.extend([f"**{vd['max_us']:.2f}**", f"{vd['mean_us']:.2f}", f"{h_mad:.1f}%", f"{h_mfu:.1f}% ({h_tf:.0f})", chk])
             crow.update({
                 f"{v}_max_us": vd["max_us"], f"{v}_mean_us": vd["mean_us"],
                 f"{v}_min_us": vd["min_us"], f"{v}_spread_us": vd["spread_us"],
+                f"{v}_hot_us": vd.get("hot_us", vd["r0_us"]),
+                f"{v}_hot_aic_mad": h_mad, f"{v}_hot_mfu": h_mfu,
+                f"{v}_hot_tflops": h_tf, f"{v}_hot_peak_tflops": vd.get("hot_peak_tflops", 0.0),
                 f"{v}_r0_aic_mad": vd["r0_aic_mad"], f"{v}_det": vd["det_neq"],
                 f"{v}_nan": vd["nan"], f"{v}_neq_vs_ac": vd.get("neq_vs_ac", -1),
                 f"{v}_tr_meta": tr.get("T_meta_us", {}).get("max", ""),
@@ -618,8 +626,14 @@ def write_imbalance_reports(results: dict, out_json: Path) -> tuple[Path, Path]:
             })
         if ac_mode != "SKIPPED":
             acd = r["ascendc"]
-            cols.extend([f"{acd['max_us']:.2f}", f"{acd['mean_us']:.2f}"])
-            crow.update({"ac_max_us": acd["max_us"], "ac_mean_us": acd["mean_us"]})
+            ac_hmad = acd.get("hot_aic_mad", acd.get("r0_aic_mad", 0.0))
+            ac_hmfu = acd.get("hot_mfu", 0.0)
+            cols.extend([f"{acd['max_us']:.2f}", f"{ac_hmad:.1f}%", f"{ac_hmfu:.1f}%"])
+            crow.update({
+                "ac_max_us": acd["max_us"], "ac_mean_us": acd["mean_us"],
+                "ac_hot_aic_mad": ac_hmad, "ac_hot_mfu": ac_hmfu,
+                "ac_hot_tflops": acd.get("hot_tflops", 0.0),
+            })
         md_lines.append("| " + " | ".join(cols) + " |")
         csv_rows.append(crow)
 
@@ -910,6 +924,38 @@ def worker(local_rank: int, args):
         "traces": {},
     }
 
+    def enrich_hot_rank(prof_info: dict, p, hot_rank: int | None, hot_rank_tok: int | None, T: int):
+        if hot_rank is None:
+            return
+        vec = torch.tensor(
+            [float(p.dur_us), float(p.aic_mad), float(p.aiv_vec), float(p.aic_total_cycles)],
+            dtype=torch.float64, device="npu",
+        )
+        gathered = [torch.empty_like(vec) for _ in range(num_ranks)]
+        dist.all_gather(gathered, vec, group=group)
+        arr = torch.stack(gathered).cpu()
+        h_dur = float(arr[hot_rank, 0].item())
+        h_mad = float(arr[hot_rank, 1].item()) * 100.0
+        h_vec = float(arr[hot_rank, 2].item()) * 100.0
+        h_cyc = float(arr[hot_rank, 3].item())
+        max_mad = float(arr[:, 1].max().item()) * 100.0
+        prof_info["hot_rank"] = int(hot_rank)
+        prof_info["hot_us"] = round(h_dur, 2)
+        prof_info["hot_aic_mad"] = round(h_mad, 2)
+        prof_info["hot_aiv_vec"] = round(h_vec, 2)
+        prof_info["hot_aic_cycles"] = int(h_cyc)
+        prof_info["max_aic_mad"] = round(max_mad, 2)
+        if hot_rank_tok is not None and h_dur > 0.0:
+            # Useful FLOPs on hot rank: Gate+Up (2*M*H*2I) + Down (2*M*I*H) + Shared = 6*(M_hot + T*SH)*H*I
+            hot_flops = 6.0 * (float(hot_rank_tok) + float(T * SH)) * float(H) * float(I)
+            hot_tf = hot_flops / (h_dur * 1e-6) / 1e12
+            # Measured hardware FP8 Cube peak at actual sustained AIC frequency (16x16x32x2 = 16384 FLOPs/cycle/AIC)
+            hot_peak_tf = (h_cyc / (h_dur * 1e-6)) * 16384.0 / 1e12 if h_cyc > 0.0 else 0.0
+            hot_mfu = (100.0 * hot_tf / hot_peak_tf) if hot_peak_tf > 0.0 else 0.0
+            prof_info["hot_tflops"] = round(hot_tf, 1)
+            prof_info["hot_peak_tflops"] = round(hot_peak_tf, 1)
+            prof_info["hot_mfu"] = round(hot_mfu, 2)
+
     def run_tl(
         kname: str,
         T: int,
@@ -923,6 +969,8 @@ def worker(local_rank: int, args):
         det_runs: int = 3,
         do_bench: bool = True,
         trace_off: int = 0,
+        hot_rank: int | None = None,
+        hot_rank_tok: int | None = None,
     ):
         kern, layout = kernels[kname]
         ws_slice = buf_u8[: max(layout.num_aligned_bytes, trace_off + 4096) if trace_off else layout.num_aligned_bytes]
@@ -1012,6 +1060,7 @@ def worker(local_rank: int, args):
                 "r0_aic_cycles": int(p.aic_total_cycles),
                 "r0_aiv_cycles": int(p.aiv_total_cycles),
             }
+            enrich_hot_rank(prof_info, p, hot_rank, hot_rank_tok, T)
 
         trace_raw = None
         if trace_off:
@@ -1029,7 +1078,17 @@ def worker(local_rank: int, args):
 
         return y_first[:T].clone(), det_tot, nan_tot, urma_rows_sum, prof_info, trace_raw
 
-    def run_ac(sb_use, T: int, x_fp8: torch.Tensor, x_sf: torch.Tensor, t_idx: torch.Tensor, t_w: torch.Tensor):
+    def run_ac(
+        sb_use,
+        T: int,
+        x_fp8: torch.Tensor,
+        x_sf: torch.Tensor,
+        t_idx: torch.Tensor,
+        t_w: torch.Tensor,
+        *,
+        hot_rank: int | None = None,
+        hot_rank_tok: int | None = None,
+    ):
         if not run_ascendc:
             return None, {
                 "max_us": 0.0, "mean_us": 0.0, "min_us": 0.0, "spread_us": 0.0,
@@ -1089,6 +1148,7 @@ def worker(local_rank: int, args):
             "r0_aic_cycles": int(p.aic_total_cycles),
             "r0_aiv_cycles": int(p.aiv_total_cycles),
         }
+        enrich_hot_rank(prof_info, p, hot_rank, hot_rank_tok, T)
         return y_ref, prof_info
 
     # ==================================================================
@@ -1239,12 +1299,15 @@ def worker(local_rank: int, args):
             cnt_e_cpu = cnt_e.cpu()
             cnt_r_cpu = cnt_e_cpu.view(num_ranks, e_loc).sum(dim=1)
             mblks_cpu = ((cnt_e_cpu + 255) // 256).view(num_ranks, e_loc).sum(dim=1)
+            hot_rank = int(cnt_r_cpu.argmax().item())
+            max_r_tok = int(cnt_r_cpu[hot_rank].item())
             r_stats = {
+                "hot_rank": hot_rank,
                 "max_e": int(cnt_e_cpu.max().item()),
                 "max_e_ratio": round(float(cnt_e_cpu.max().item()) / max(mean_e_glob, 1e-6), 2),
                 "p95_e": int(torch.quantile(cnt_e_cpu.float(), 0.95).item()),
-                "max_rank_tok": int(cnt_r_cpu.max().item()),
-                "max_rank_ratio": round(float(cnt_r_cpu.max().item()) / max(mean_r_glob, 1e-6), 2),
+                "max_rank_tok": max_r_tok,
+                "max_rank_ratio": round(float(max_r_tok) / max(mean_r_glob, 1e-6), 2),
                 "min_rank_tok": int(cnt_r_cpu.min().item()),
                 "max_mblks": int(mblks_cpu.max().item()),
                 "mean_mblks": round(float(mblks_cpu.float().mean().item()), 2),
@@ -1253,7 +1316,10 @@ def worker(local_rank: int, args):
             y_ac_c = None
             prof_ac_c = {"max_us": 0.0, "mean_us": 0.0, "min_us": 0.0, "spread_us": 0.0, "skipped": True}
             if run_ascendc and (not args.imb_sglang):
-                y_ac_c, prof_ac_c = run_ac(sb96, T_imb, x_imb, x_imb_sf, idx_c, w_c)
+                y_ac_c, prof_ac_c = run_ac(
+                    sb96, T_imb, x_imb, x_imb_sf, idx_c, w_c,
+                    hot_rank=hot_rank, hot_rank_tok=max_r_tok,
+                )
 
             var_out: dict[str, dict] = {}
             tr_out: dict[str, dict] = {}
@@ -1262,6 +1328,7 @@ def worker(local_rank: int, args):
                 y_v, det_v, nan_v, wqe_v, prof_v, _ = run_tl(
                     f"imb_{vname}", T_imb, x_imb, x_imb_sf, idx_c, w_c,
                     is_urma=use_urma_fs, use_sentinel=True, det_runs=2,
+                    hot_rank=hot_rank, hot_rank_tok=max_r_tok,
                 )
                 if vi == 0:
                     y_v0 = y_v
@@ -1308,14 +1375,19 @@ def worker(local_rank: int, args):
             if rank == 0:
                 v_str = " | ".join(
                     f"{vn}={var_out[vn]['max_us']:6.1f}/{var_out[vn]['mean_us']:6.1f} "
-                    f"(mad={var_out[vn]['r0_aic_mad']:4.1f}%,fw={tr_out[vn]['T_first_wave_wait_us']['max']:4.1f},"
+                    f"(hotMAD={var_out[vn].get('hot_aic_mad', var_out[vn]['r0_aic_mad']):4.1f}%,"
+                    f"hotMFU={var_out[vn].get('hot_mfu', 0.0):4.1f}%[{var_out[vn].get('hot_tflops', 0.0):.0f}TF],"
+                    f"fw={tr_out[vn]['T_first_wave_wait_us']['max']:4.1f},"
                     f"cmp={tr_out[vn]['T_compute_main_us']['max']:5.1f},red={tr_out[vn]['T_final_reduce_us']['max']:5.1f},"
                     f"det={var_out[vn]['det_neq']},neq={var_out[vn]['neq_vs_ac']})"
                     for vn in imb_variants
                 )
-                ac_str = f" | AC={prof_ac_c['max_us']:6.1f}" if (run_ascendc and not args.imb_sglang and prof_ac_c["max_us"] > 0) else ""
+                ac_str = (
+                    f" | AC={prof_ac_c['max_us']:6.1f}(hotMAD={prof_ac_c.get('hot_aic_mad', 0.0):4.1f}%,hotMFU={prof_ac_c.get('hot_mfu', 0.0):4.1f}%)"
+                    if (run_ascendc and not args.imb_sglang and prof_ac_c["max_us"] > 0) else ""
+                )
                 print(
-                    f"  {cname:<14s} | max_e={r_stats['max_e']:4d}({r_stats['max_e_ratio']:4.1f}x) "
+                    f"  {cname:<14s} (R{hot_rank:<2d}) | max_e={r_stats['max_e']:4d}({r_stats['max_e_ratio']:4.1f}x) "
                     f"max_r={r_stats['max_rank_tok']:5d}({r_stats['max_rank_ratio']:5.2f}x) mblk={r_stats['max_mblks']:2d} "
                     f"| {v_str}{ac_str}",
                     flush=True,
