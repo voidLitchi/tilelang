@@ -129,7 +129,7 @@ def make_ep64_topk(
     elif mode == "skew":
         # DeepGEMM-matched EP64 snake-shuffled skewed popularity (-log u)^0.80 across all 64 ranks
         # (avoids concentrating all top-9 hot experts onto rank 0; realistic max_expert_tokens ~ 300-400)
-        e_local = E // 64 if E % 64 == 0 else max(1, E // 8)
+        e_local = 9 if (E % 9 == 0) else (E // 64 if E % 64 == 0 else max(1, E // 8))
         n_ranks = E // e_local
         u = (torch.arange(E, dtype=torch.float32, device="cpu") + 0.5) / E
         base_w = (-u.log()).pow(0.80)
@@ -139,6 +139,31 @@ def make_ep64_topk(
         rank_perm = torch.randn((n_ranks,), dtype=torch.float32, device="cpu", generator=shared_gen).argsort()
         rank_drift = torch.randn((n_ranks, 1), dtype=torch.float32, device="cpu", generator=shared_gen).mul(0.15).exp()
         probs = (grid.t()[rank_perm] * rank_drift).reshape(E).to(torch.float64)
+        probs = probs / probs.sum()
+    elif mode in ("imb_2x", "imb_3x", "imb_single_hot", "imb_6x", "imb_ring52"):
+        # Graduated no-EPLB hot-rank collision cases (hot experts spread across e<2 and e>=2 on Rank 0)
+        e_local = 9 if (E % 9 == 0) else max(1, E // 64)
+        n_ranks = max(1, E // e_local)
+        hot_cfg = {
+            "imb_2x":         ([0, 4],                min(0.55, 1.15 / n_ranks)),
+            "imb_3x":         ([0, 2, 5],             min(0.65, 2.30 / n_ranks)),
+            "imb_single_hot": ([3],                   min(0.40, 3.50 / n_ranks)),
+            "imb_6x":         ([0, 2, 3, 5, 7],       min(0.75, 6.20 / n_ranks)),
+            "imb_ring52":     ([0, 1, 2, 3, 5, 6, 7], min(0.92, 18.0 / n_ranks)),
+        }
+        hot_local, share = hot_cfg[mode]
+        hot_ids = [le for le in hot_local if le < e_local]
+        probs = torch.full((E,), (1.0 - share) / max(1, E - len(hot_ids)), dtype=torch.float64, device="cpu")
+        for le in hot_ids:
+            probs[le] = share / len(hot_ids)
+        probs = probs / probs.sum()
+    elif mode == "imb_zipf085":
+        # Realistic whole-layer no-EPLB Zipf(alpha=0.85) with random (unbalanced, non-snake) rank placement
+        ranks_e = torch.arange(1, E + 1, dtype=torch.float64, device="cpu")
+        w_zipf = ranks_e.pow(-0.85)
+        perm_gen = torch.Generator(device="cpu").manual_seed(31085 + seed_offset)
+        perm = torch.randperm(E, generator=perm_gen, device="cpu")
+        probs = w_zipf[perm]
         probs = probs / probs.sum()
     else:
         raise ValueError(f"Unknown routing mode: {mode}")
@@ -227,6 +252,17 @@ def decode_trace_stages(trace_u64: torch.Tensor, freq_mhz: float) -> dict[str, f
 FULL_SPEC_BS = (1, 2, 4, 8, 16)
 FULL_SPEC_TOKENS = (4, 6, 8)
 FULL_SPEC_GRID = [(bs, tok) for bs in FULL_SPEC_BS for tok in FULL_SPEC_TOKENS]
+
+IMBALANCE_SWEEP_CASES = (
+    "uniform",
+    "skew",
+    "imb_2x",
+    "imb_3x",
+    "imb_single_hot",
+    "imb_zipf085",
+    "imb_6x",
+    "imb_ring52",
+)
 
 SPEC_PRESETS: dict[str, dict] = {
     "e0": dict(
@@ -452,6 +488,169 @@ def write_full_spec_reports(results: dict, out_json: Path) -> tuple[Path, Path]:
     return md_path, csv_path
 
 
+def resolve_imbalance_variants(imb_variants_str: str) -> list[str]:
+    sig_params = set(inspect.signature(build_mega_moe_stage4).parameters.keys())
+    raw = [s.strip().lower() for s in imb_variants_str.split(",") if s.strip()]
+    if not raw or raw == ["auto"]:
+        out = ["e0"]
+        if {"opt_disp_pipe", "opt_coop_disp_aiv0", "opt_scalar_disp_pub", "opt_hybrid_sharded_reduce"} <= sig_params:
+            out.append("e2_int_d1")
+        elif "dispatch_urma" in sig_params:
+            out.append("e2")
+        return out
+    return resolve_full_spec_variants(imb_variants_str)
+
+
+def build_imbalance_kernel_specs(
+    variants: list[str],
+    cap_v: int,
+    trace_off_by_du: dict[bool, int],
+    *,
+    use_urma: bool = True,
+    sglang_mode: bool = False,
+) -> list[tuple[str, dict]]:
+    sig_params = set(inspect.signature(build_mega_moe_stage4).parameters.keys())
+    out = []
+    for v in variants:
+        preset = dict(SPEC_PRESETS[v])
+        if not use_urma:
+            preset["combine_urma"] = False
+            preset["dispatch_urma"] = False
+            preset.pop("dispatch_urma_experts", None)
+        is_du = bool(preset.get("dispatch_urma", False))
+        base_kw = dict(
+            cap=cap_v,
+            has_rms_norm=(not sglang_mode),
+            soft_clamp=sglang_mode,
+            shared_routed_post_scale=(2.5 if sglang_mode else None),
+            **preset,
+        )
+        if "early_shared_l2" in sig_params:
+            base_kw["early_shared_l2"] = False
+        out.append((f"imb_{v}", {**base_kw, "trace_offset_bytes": 0}))
+        out.append((f"tr_imb_{v}", {**base_kw, "trace_offset_bytes": trace_off_by_du[is_du]}))
+    return out
+
+
+def write_imbalance_reports(results: dict, out_json: Path) -> tuple[Path, Path]:
+    meta = results["meta"]
+    variants = meta["imb_variants"]
+    rows = results["imbalance_rows"]
+    ac_mode = meta["ascendc_combine_mode"]
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
+
+    stem = out_json.stem
+    base_name = stem[:-len("_results")] if stem.endswith("_results") else stem
+    md_path = out_json.parent / f"{base_name}_summary.md"
+    csv_path = out_json.parent / f"{base_name}_results.csv"
+
+    md_lines = [
+        "# Mega-MoE Stage 4 Extreme Expert Imbalance Sweep (No-EPLB Stress Test)",
+        "",
+        f"- **Cluster**: `{meta['num_nodes']}x{meta['local_world_size']} = {meta['num_ranks']} ranks` | "
+        f"`E={meta['E']} (E_local={meta['E_local']})`, `T={meta['T']}`, `H={meta['H']}`, `I={meta['I']}`, `K={meta['K']}`, `SH={meta['SH']}`",
+        f"- **Mode**: `{'SGLang+GLM' if meta['sglang_mode'] else 'Fused RMSNorm'}` | "
+        f"**Variants**: `{', '.join(variants)}` | **AscendC Mode**: `{ac_mode}` | `ring_blocks={meta['ring_blocks']}`",
+        "",
+        "## 1. End-to-End Latency vs Load Imbalance",
+        "",
+    ]
+    header = ["Case", "max_e (xMean)", "max_rank_tok (xMean)", "mblk256_max (avg)"]
+    align = [":---", "---:", "---:", "---:"]
+    for v in variants:
+        header.extend([f"{v} Max (us)", f"{v} Mean", f"{v} MAD%", f"{v} Check"])
+        align.extend(["---:", "---:", "---:", ":---"])
+    if ac_mode != "SKIPPED":
+        header.extend([f"AC({ac_mode}) Max", "AC Mean"])
+        align.extend(["---:", "---:"])
+    md_lines.append("| " + " | ".join(header) + " |")
+    md_lines.append("| " + " | ".join(align) + " |")
+
+    csv_fields = [
+        "case", "T", "max_e", "max_e_ratio", "p95_e", "max_rank_tok", "max_rank_ratio",
+        "min_rank_tok", "max_mblks", "mean_mblks",
+    ]
+    for v in variants:
+        csv_fields.extend([
+            f"{v}_max_us", f"{v}_mean_us", f"{v}_min_us", f"{v}_spread_us",
+            f"{v}_r0_aic_mad", f"{v}_det", f"{v}_nan", f"{v}_neq_vs_ac",
+            f"{v}_tr_meta", f"{v}_tr_fw_wait", f"{v}_tr_cmp", f"{v}_tr_aiv0_w",
+            f"{v}_tr_tail_comm", f"{v}_tr_reduce", f"{v}_tr_tot",
+        ])
+    if ac_mode != "SKIPPED":
+        csv_fields.extend(["ac_max_us", "ac_mean_us"])
+
+    csv_rows = []
+    for r in rows:
+        st = r["routing_stats"]
+        cols = [
+            f"`{r['case']}`",
+            f"{st['max_e']} (`{st['max_e_ratio']:.1f}x`)",
+            f"**{st['max_rank_tok']}** (`{st['max_rank_ratio']:.2f}x`)",
+            f"{st['max_mblks']} ({st['mean_mblks']:.1f})",
+        ]
+        crow = {
+            "case": r["case"], "T": meta["T"],
+            "max_e": st["max_e"], "max_e_ratio": st["max_e_ratio"], "p95_e": st["p95_e"],
+            "max_rank_tok": st["max_rank_tok"], "max_rank_ratio": st["max_rank_ratio"],
+            "min_rank_tok": st["min_rank_tok"], "max_mblks": st["max_mblks"], "mean_mblks": st["mean_mblks"],
+        }
+        for v in variants:
+            vd = r["variants"][v]
+            tr = r["traces"].get(v, {})
+            chk = f"det={vd['det_neq']},nan={vd['nan']}"
+            if vd.get("neq_vs_ac", -1) >= 0:
+                chk += f",neq={vd['neq_vs_ac']}"
+            cols.extend([f"**{vd['max_us']:.2f}**", f"{vd['mean_us']:.2f}", f"{vd['r0_aic_mad']:.1f}%", chk])
+            crow.update({
+                f"{v}_max_us": vd["max_us"], f"{v}_mean_us": vd["mean_us"],
+                f"{v}_min_us": vd["min_us"], f"{v}_spread_us": vd["spread_us"],
+                f"{v}_r0_aic_mad": vd["r0_aic_mad"], f"{v}_det": vd["det_neq"],
+                f"{v}_nan": vd["nan"], f"{v}_neq_vs_ac": vd.get("neq_vs_ac", -1),
+                f"{v}_tr_meta": tr.get("T_meta_us", {}).get("max", ""),
+                f"{v}_tr_fw_wait": tr.get("T_first_wave_wait_us", {}).get("max", ""),
+                f"{v}_tr_cmp": tr.get("T_compute_main_us", {}).get("max", ""),
+                f"{v}_tr_aiv0_w": tr.get("T_aiv0_weights_us", {}).get("max", ""),
+                f"{v}_tr_tail_comm": tr.get("T_tail_comm_us", {}).get("max", ""),
+                f"{v}_tr_reduce": tr.get("T_final_reduce_us", {}).get("max", ""),
+                f"{v}_tr_tot": tr.get("T_total_cyc_us", {}).get("max", ""),
+            })
+        if ac_mode != "SKIPPED":
+            acd = r["ascendc"]
+            cols.extend([f"{acd['max_us']:.2f}", f"{acd['mean_us']:.2f}"])
+            crow.update({"ac_max_us": acd["max_us"], "ac_mean_us": acd["mean_us"]})
+        md_lines.append("| " + " | ".join(cols) + " |")
+        csv_rows.append(crow)
+
+    md_lines.extend([
+        "",
+        "## 2. 5-Stage Hardware Trace Breakdown (Max / Mean across Ranks, us)",
+        "",
+        "| Case | Variant | `T_meta` | `T_fw_wait` | `T_compute_main` | `T_aiv0_weights` | `T_tail_comm` | `T_final_reduce` | `T_total` |",
+        "|:---|:---|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for r in rows:
+        for v in variants:
+            tr = r["traces"].get(v)
+            if not tr:
+                continue
+            def fmt(k):
+                return f"{tr[k]['max']:.1f} ({tr[k]['mean']:.1f})"
+            md_lines.append(
+                f"| `{r['case']}` | `{v}` | {fmt('T_meta_us')} | {fmt('T_first_wave_wait_us')} "
+                f"| {fmt('T_compute_main_us')} | {fmt('T_aiv0_weights_us')} | {fmt('T_tail_comm_us')} "
+                f"| {fmt('T_final_reduce_us')} | **{fmt('T_total_cyc_us')}** |"
+            )
+
+    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=csv_fields)
+        writer.writeheader()
+        writer.writerows(csv_rows)
+    return md_path, csv_path
+
+
 def worker(local_rank: int, args):
     torch.npu.set_device(local_rank)
     if args.init_file:
@@ -484,10 +683,14 @@ def worker(local_rank: int, args):
     POST_SCALE = 2.5
 
     if rank == 0:
+        extra_tag = ""
+        if args.full_spec:
+            extra_tag = f" | FULL-SPEC (RMSNorm, 15 BSxTok shapes, variants={args.spec_variants}, routing={args.spec_routing})"
+        elif args.imbalance_sweep:
+            extra_tag = f" | IMBALANCE-SWEEP (T={args.imb_tokens}, sglang={args.imb_sglang}, variants={args.imb_variants})"
         print(
             f"[EP64] Initialized world_size={num_ranks} (nodes={args.num_nodes}x{args.local_world_size}), "
-            f"E={E} (E_local={e_loc}), H={H}, I={I}, K={K}, SH={SH}"
-            + (f" | FULL-SPEC (RMSNorm, 15 BSxTok shapes, variants={args.spec_variants}, routing={args.spec_routing})" if args.full_spec else ""),
+            f"E={E} (E_local={e_loc}), H={H}, I={I}, K={K}, SH={SH}{extra_tag}",
             flush=True,
         )
 
@@ -539,6 +742,21 @@ def worker(local_rank: int, args):
             num_ranks, E, max_cap, K, H, I, "fp8xfp4", "swiglu", SH
         )[0]
         req_bytes = max(ac_bytes_max, lay_max_tl.num_aligned_bytes + 4096)
+    elif args.imbalance_sweep:
+        imb_variants = resolve_imbalance_variants(args.imb_variants)
+        imb_cap = max(96, int(args.imb_tokens))
+        any_du = use_urma_fs and any(SPEC_PRESETS[v].get("dispatch_urma", False) for v in imb_variants)
+        lay96 = Stage4WorkspaceLayout(num_ranks, E, SH, imb_cap, K, H, I, dispatch_urma=False)
+        lay96_du = Stage4WorkspaceLayout(num_ranks, E, SH, imb_cap, K, H, I, dispatch_urma=any_du)
+        imb_trace_off = {False: lay96.num_aligned_bytes, True: lay96_du.num_aligned_bytes}
+        specs = build_imbalance_kernel_specs(
+            imb_variants, imb_cap, imb_trace_off, use_urma=use_urma_fs, sglang_mode=args.imb_sglang
+        )
+        max_cap = imb_cap
+        ac_bytes_max = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
+            num_ranks, E, max_cap, K, H, I, "fp8xfp4", "swiglu", SH
+        )[0]
+        req_bytes = max(ac_bytes_max, max(lay96.num_aligned_bytes, lay96_du.num_aligned_bytes) + 4096)
     else:
         lay96 = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I, dispatch_urma=False)
         lay96_du = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I, dispatch_urma=True)
@@ -625,6 +843,9 @@ def worker(local_rank: int, args):
             sb_by_cap[cap_c] = deep_gemm.SymmBuffer(group, E, cap_c, K, H, I, num_shared_experts=SH, base=sb_base, **ac_sb_urma_kwargs)
         sb192 = None
         sb96 = sb_by_cap[min(fs_caps)]
+    elif args.imbalance_sweep:
+        sb96 = deep_gemm.SymmBuffer(group, E, imb_cap, K, H, I, num_shared_experts=SH, base=sb_base, **ac_sb_urma_kwargs)
+        sb192 = None
     else:
         sb192 = deep_gemm.SymmBuffer(group, E, 192, K, H, I, num_shared_experts=SH, base=sb_base, **ac_sb_urma_kwargs) if args.include_t192 else None
         sb96 = deep_gemm.SymmBuffer(group, E, 96, K, H, I, num_shared_experts=SH, base=sb_base, **ac_sb_urma_kwargs)
@@ -635,7 +856,7 @@ def worker(local_rank: int, args):
     )
     rank_hosts = [r // args.local_world_size for r in range(num_ranks)]
     urma_mgr = None
-    if (not args.full_spec) or use_urma_fs:
+    if ((not args.full_spec) and (not args.imbalance_sweep)) or use_urma_fs:
         urma_mgr = UrmaChannelManager(
             hccl_group_name=comm_name,
             buf_u8=buf_u8,
@@ -978,6 +1199,139 @@ def worker(local_rank: int, args):
             urma_mgr.destroy()
         for sb_v in sb_by_cap.values():
             sb_v.destroy()
+        dist.barrier(group)
+        dist.destroy_process_group()
+        return
+
+    # ==================================================================
+    # OPTIONAL IMBALANCE-SWEEP MODE: Graduated No-EPLB Extreme Imbalance Stress Test
+    # ==================================================================
+    if args.imbalance_sweep:
+        T_imb = int(args.imb_tokens)
+        case_list = [c.strip() for c in args.imb_cases.split(",") if c.strip()] if args.imb_cases else list(IMBALANCE_SWEEP_CASES)
+        results["meta"].update({
+            "mode": "imbalance_sweep_no_eplb",
+            "T": T_imb,
+            "sglang_mode": bool(args.imb_sglang),
+            "imb_variants": imb_variants,
+            "imb_cases": case_list,
+            "ring_blocks": lay96.num_ring_blocks,
+            "warmups": args.warmups,
+            "tests": args.tests,
+        })
+        if rank == 0:
+            print(
+                f"\n=== [IMBALANCE-SWEEP] T={T_imb} | mode={'SGLang+GLM' if args.imb_sglang else 'RMSNorm'} "
+                f"| variants={imb_variants} | cases={case_list} | ring_blocks={lay96.num_ring_blocks} ===",
+                flush=True,
+            )
+        x_imb, x_imb_sf = make_npu_fp8((T_imb, H), 42000 + rank)
+        sys_freq_mhz = 1000.0
+        freq_calibrated = False
+        imb_rows: list[dict] = []
+        mean_e_glob = float(num_ranks * T_imb * K) / float(E)
+        mean_r_glob = float(T_imb * K)
+
+        for ci, cname in enumerate(case_list):
+            idx_c, w_c = make_ep64_topk(T_imb, K, E, rank, cname, seed_offset=ci)
+            cnt_e = torch.bincount(idx_c.reshape(-1), minlength=E).to(torch.int64)
+            dist.all_reduce(cnt_e, op=dist.ReduceOp.SUM, group=group)
+            cnt_e_cpu = cnt_e.cpu()
+            cnt_r_cpu = cnt_e_cpu.view(num_ranks, e_loc).sum(dim=1)
+            mblks_cpu = ((cnt_e_cpu + 255) // 256).view(num_ranks, e_loc).sum(dim=1)
+            r_stats = {
+                "max_e": int(cnt_e_cpu.max().item()),
+                "max_e_ratio": round(float(cnt_e_cpu.max().item()) / max(mean_e_glob, 1e-6), 2),
+                "p95_e": int(torch.quantile(cnt_e_cpu.float(), 0.95).item()),
+                "max_rank_tok": int(cnt_r_cpu.max().item()),
+                "max_rank_ratio": round(float(cnt_r_cpu.max().item()) / max(mean_r_glob, 1e-6), 2),
+                "min_rank_tok": int(cnt_r_cpu.min().item()),
+                "max_mblks": int(mblks_cpu.max().item()),
+                "mean_mblks": round(float(mblks_cpu.float().mean().item()), 2),
+            }
+
+            y_ac_c = None
+            prof_ac_c = {"max_us": 0.0, "mean_us": 0.0, "min_us": 0.0, "spread_us": 0.0, "skipped": True}
+            if run_ascendc and (not args.imb_sglang):
+                y_ac_c, prof_ac_c = run_ac(sb96, T_imb, x_imb, x_imb_sf, idx_c, w_c)
+
+            var_out: dict[str, dict] = {}
+            tr_out: dict[str, dict] = {}
+            y_v0 = None
+            for vi, vname in enumerate(imb_variants):
+                y_v, det_v, nan_v, wqe_v, prof_v, _ = run_tl(
+                    f"imb_{vname}", T_imb, x_imb, x_imb_sf, idx_c, w_c,
+                    is_urma=use_urma_fs, use_sentinel=True, det_runs=2,
+                )
+                if vi == 0:
+                    y_v0 = y_v
+                neq_ac = int(sum_all(float((y_v.view(torch.int16) != y_ac_c.view(torch.int16)).sum().item()), group)) if y_ac_c is not None else -1
+                neq_v0 = 0 if vi == 0 else int(sum_all(float((y_v0.view(torch.int16) != y_v.view(torch.int16)).sum().item()), group))
+                var_out[vname] = {
+                    **prof_v, "det_neq": det_v, "nan": nan_v, "urma_rows": wqe_v,
+                    "neq_vs_ac": neq_ac, "neq_vs_v0": neq_v0,
+                }
+                is_du_v = use_urma_fs and bool(SPEC_PRESETS[vname].get("dispatch_urma", False))
+                tr_off_v = imb_trace_off[is_du_v]
+                _, _, _, _, _, tr_raw = run_tl(
+                    f"tr_imb_{vname}", T_imb, x_imb, x_imb_sf, idx_c, w_c,
+                    is_urma=use_urma_fs, use_sentinel=True, det_runs=0, do_bench=False, trace_off=tr_off_v,
+                )
+                if not freq_calibrated:
+                    t0_v = tr_raw[:, 0].cpu().to(torch.int64)
+                    t8_v = tr_raw[:, 8].cpu().to(torch.int64)
+                    raw_cyc = float((t8_v[t8_v > 0].max() - t0_v[t0_v > 0].min()).item())
+                    est_mhz = raw_cyc / max(prof_v["r0_us"], 1.0)
+                    if 44.0 <= est_mhz <= 56.0:
+                        sys_freq_mhz = 50.0
+                    elif 880.0 <= est_mhz <= 1120.0:
+                        sys_freq_mhz = 1000.0
+                    else:
+                        ft = torch.tensor([est_mhz], dtype=torch.float64, device="npu")
+                        dist.broadcast(ft, src=0, group=group)
+                        sys_freq_mhz = float(ft.item())
+                    results["meta"]["sys_counter_freq_mhz"] = round(sys_freq_mhz, 2)
+                    freq_calibrated = True
+                st_loc = decode_trace_stages(tr_raw, sys_freq_mhz)
+                tr_agg = {}
+                for ks, vs in st_loc.items():
+                    mx, mn, mi = gather_stats(vs, group, num_ranks)
+                    tr_agg[ks] = {"max": round(mx, 2), "mean": round(mn, 2), "min": round(mi, 2)}
+                tr_out[vname] = tr_agg
+
+            row_entry = {
+                "case": cname, "routing_stats": r_stats, "variants": var_out, "traces": tr_out, "ascendc": prof_ac_c,
+            }
+            imb_rows.append(row_entry)
+            results["cases"][cname] = {**var_out, "routing_stats": r_stats, "AscendC_DeepGEMM": prof_ac_c}
+            results["traces"][cname] = tr_out
+            if rank == 0:
+                v_str = " | ".join(
+                    f"{vn}={var_out[vn]['max_us']:6.1f}/{var_out[vn]['mean_us']:6.1f} "
+                    f"(mad={var_out[vn]['r0_aic_mad']:4.1f}%,fw={tr_out[vn]['T_first_wave_wait_us']['max']:4.1f},"
+                    f"cmp={tr_out[vn]['T_compute_main_us']['max']:5.1f},red={tr_out[vn]['T_final_reduce_us']['max']:5.1f},"
+                    f"det={var_out[vn]['det_neq']},neq={var_out[vn]['neq_vs_ac']})"
+                    for vn in imb_variants
+                )
+                ac_str = f" | AC={prof_ac_c['max_us']:6.1f}" if (run_ascendc and not args.imb_sglang and prof_ac_c["max_us"] > 0) else ""
+                print(
+                    f"  {cname:<14s} | max_e={r_stats['max_e']:4d}({r_stats['max_e_ratio']:4.1f}x) "
+                    f"max_r={r_stats['max_rank_tok']:5d}({r_stats['max_rank_ratio']:5.2f}x) mblk={r_stats['max_mblks']:2d} "
+                    f"| {v_str}{ac_str}",
+                    flush=True,
+                )
+
+        results["imbalance_rows"] = imb_rows
+        if rank == 0 and args.output_json:
+            out_p = Path(args.output_json)
+            md_p, csv_p = write_imbalance_reports(results, out_p)
+            print(f"\n[IMBALANCE-SWEEP] Saved JSON -> {out_p}", flush=True)
+            print(f"[IMBALANCE-SWEEP] Saved MD   -> {md_p}", flush=True)
+            print(f"[IMBALANCE-SWEEP] Saved CSV  -> {csv_p}", flush=True)
+
+        if urma_mgr is not None:
+            urma_mgr.destroy()
+        sb96.destroy()
         dist.barrier(group)
         dist.destroy_process_group()
         return
@@ -1354,6 +1708,16 @@ def main():
                    help="In --full-spec, compile cap=T per shape instead of 2 production buckets (96, 128).")
     p.add_argument("--no-dedup-t", action="store_true", default=False,
                    help="In --full-spec, run all 15 (BS,tokens) pairs separately instead of reusing identical T.")
+    p.add_argument("--imbalance-sweep", action="store_true", default=False,
+                   help="Run 8-tier extreme expert imbalance sweep (no-EPLB stress test: uniform -> 2x -> 3x -> single_hot -> zipf0.85 -> 6x -> ring52).")
+    p.add_argument("--imb-variants", type=str, default="auto",
+                   help="Comma-separated presets for --imbalance-sweep (default: auto -> e0,e2_int_d1).")
+    p.add_argument("--imb-cases", type=str, default="",
+                   help="Comma-separated subset of imbalance cases (default: all 8 tiers).")
+    p.add_argument("--imb-tokens", type=int, default=96,
+                   help="Tokens per rank for --imbalance-sweep (default: 96).")
+    p.add_argument("--imb-sglang", action="store_true", default=False,
+                   help="Run --imbalance-sweep in SGLang+GLM mode (has_rms_norm=False, soft_clamp=True, post_scale=2.5).")
     p.add_argument("--precompile-only", action="store_true", default=False,
                    help="Offline compile all EP64 TileLang variants with Target('ascend') without touching any NPU.")
     p.add_argument("--jobs", type=int, default=min(8, max(1, (os.cpu_count() or 4) // 4)),
@@ -1361,7 +1725,11 @@ def main():
     p.add_argument("--output-json", type=str, default="")
     args = p.parse_args()
     if not args.output_json:
-        args.output_json = str(_THIS_DIR / ("ep64_full_spec_results.json" if args.full_spec else "ep64_results.json"))
+        default_name = (
+            "ep64_full_spec_results.json" if args.full_spec
+            else ("ep64_imbalance_results.json" if args.imbalance_sweep else "ep64_results.json")
+        )
+        args.output_json = str(_THIS_DIR / default_name)
     if args.precompile_only:
         from tvm.target import Target
         num_ranks = args.num_nodes * args.local_world_size
@@ -1370,14 +1738,27 @@ def main():
             fs_variants = resolve_full_spec_variants(args.spec_variants)
             fs_caps = full_spec_caps(args.per_shape_cap)
             specs = build_full_spec_kernel_specs(fs_variants, fs_caps, use_urma=(args.num_nodes >= 2))
+            mode_tag = f"FULL-SPEC ({args.spec_variants})"
+        elif args.imbalance_sweep:
+            use_u = (args.num_nodes >= 2)
+            imb_variants = resolve_imbalance_variants(args.imb_variants)
+            imb_cap = max(96, int(args.imb_tokens))
+            any_du = use_u and any(SPEC_PRESETS[v].get("dispatch_urma", False) for v in imb_variants)
+            lay0 = Stage4WorkspaceLayout(num_ranks, E, SH, imb_cap, K, H, I, dispatch_urma=False)
+            lay1 = Stage4WorkspaceLayout(num_ranks, E, SH, imb_cap, K, H, I, dispatch_urma=any_du)
+            specs = build_imbalance_kernel_specs(
+                imb_variants, imb_cap, {False: lay0.num_aligned_bytes, True: lay1.num_aligned_bytes},
+                use_urma=use_u, sglang_mode=args.imb_sglang,
+            )
+            mode_tag = f"IMBALANCE-SWEEP ({','.join(imb_variants)})"
         else:
             lay96 = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I, dispatch_urma=False)
             lay96_du = Stage4WorkspaceLayout(num_ranks, E, SH, 96, K, H, I, dispatch_urma=True)
             specs = build_default_kernel_specs(lay96.num_aligned_bytes, lay96_du.num_aligned_bytes, args.include_t192)
+            mode_tag = "EP64"
         t0 = time.time()
         ensure_urma_lib()
         jobs = max(1, int(args.jobs))
-        mode_tag = f"FULL-SPEC ({args.spec_variants})" if args.full_spec else "EP64"
         print(f"[PRECOMPILE] Compiling {len(specs)} {mode_tag} variants (jobs={jobs}, zero NPU) -> {os.environ.get('TILELANG_CACHE_DIR')}", flush=True)
         if jobs == 1:
             with Target("ascend"):

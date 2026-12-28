@@ -21,17 +21,22 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 MODE="run"
 IS_FULL_SPEC="0"
+IS_IMB_SWEEP="0"
 PASSTHROUGH=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --check)      MODE="check"; shift ;;
-    --precompile) MODE="precompile"; shift ;;
-    --full-spec)  IS_FULL_SPEC="1"; PASSTHROUGH+=("$1"); shift ;;
-    *)            PASSTHROUGH+=("$1"); shift ;;
+    --check)           MODE="check"; shift ;;
+    --precompile)      MODE="precompile"; shift ;;
+    --full-spec)       IS_FULL_SPEC="1"; PASSTHROUGH+=("$1"); shift ;;
+    --imbalance-sweep) IS_IMB_SWEEP="1"; PASSTHROUGH+=("$1"); shift ;;
+    *)                 PASSTHROUGH+=("$1"); shift ;;
   esac
 done
 if [[ " ${EXTRA_ARGS:-} " == *" --full-spec "* ]]; then
   IS_FULL_SPEC="1"
+fi
+if [[ " ${EXTRA_ARGS:-} " == *" --imbalance-sweep "* ]]; then
+  IS_IMB_SWEEP="1"
 fi
 
 # 1. Auto-source CANN if ASCEND_HOME_PATH is not already configured in the SGLang container
@@ -171,13 +176,18 @@ if [[ "${IS_FULL_SPEC}" == "1" ]]; then
   OUT_MD="${OUT_MD:-${OUT_DIR}/ep64_full_spec_summary.md}"
   OUT_CSV="${OUT_DIR}/ep64_full_spec_results.csv"
   LOG_FILE="${OUT_DIR}/ep64_full_spec_node${NODE_RANK}.log"
+elif [[ "${IS_IMB_SWEEP}" == "1" ]]; then
+  OUT_JSON="${OUT_JSON:-${OUT_DIR}/ep64_imbalance_results.json}"
+  OUT_MD="${OUT_MD:-${OUT_DIR}/ep64_imbalance_summary.md}"
+  OUT_CSV="${OUT_DIR}/ep64_imbalance_results.csv"
+  LOG_FILE="${OUT_DIR}/ep64_imbalance_node${NODE_RANK}.log"
 else
   OUT_JSON="${OUT_JSON:-${OUT_DIR}/ep64_results.json}"
   OUT_MD="${OUT_MD:-${OUT_DIR}/ep64_summary.md}"
   LOG_FILE="${OUT_DIR}/ep64_node${NODE_RANK}.log"
 fi
 
-echo "=== [EP64 RUN] node_rank=${NODE_RANK}/${NNODES} master=${MASTER_ADDR}:${MASTER_PORT} host=$(hostname) full_spec=${IS_FULL_SPEC} ==="
+echo "=== [EP64 RUN] node_rank=${NODE_RANK}/${NNODES} master=${MASTER_ADDR}:${MASTER_PORT} host=$(hostname) full_spec=${IS_FULL_SPEC} imb_sweep=${IS_IMB_SWEEP} ==="
 echo "    out_json=${OUT_JSON} | log=${LOG_FILE}"
 
 # shellcheck disable=SC2086
@@ -196,6 +206,15 @@ if [[ "${NODE_RANK}" == "0" ]] && [[ -f "${OUT_JSON}" ]]; then
     echo ""
     echo "====================================================================="
     echo "DONE (FULL-SPEC 15-Shape RMSNorm)! Files on Node 0:"
+    echo "  1) ${OUT_JSON}"
+    echo "  2) ${OUT_MD}"
+    echo "  3) ${OUT_CSV}"
+    echo "  (optional full log: ${LOG_FILE})"
+    echo "====================================================================="
+  elif [[ "${IS_IMB_SWEEP}" == "1" ]]; then
+    echo ""
+    echo "====================================================================="
+    echo "DONE (IMBALANCE-SWEEP 8-Tier No-EPLB)! Files on Node 0:"
     echo "  1) ${OUT_JSON}"
     echo "  2) ${OUT_MD}"
     echo "  3) ${OUT_CSV}"
