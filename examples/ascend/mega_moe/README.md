@@ -574,4 +574,15 @@ NNODES=8 NODE_RANK=<0..7> MASTER_ADDR=<NODE0_IP> \
    - **离线 36-AIC EP64 编译验证**：8/8 生产配置（`E=576/640/704`、RMSNorm/SGLang、URMA+E2+B3、Trace/InstProf、Prefill `cap=2048`）全部通过 `Target("ascend")` 编译与静态断言。
    - **32-AIC 实卡非 2 次冪核数精度验证（`lab950-10` EP8）**：36/36 全数 PASS（`C ∈ {20, 24, 28, 32} × E_local ∈ {9, 10, 11}`，覆盖全部 SGLang half-tail、空冗余专家、越界路由、5-step 连续无重置及 AscendC 对标；全部 `det=0, nan=0, neq_vs_32=0, cos=1.000000`）。
    - **注意**：切勿在 32-AIC 硬件上直接 launch `num_ai_cores = 36` 的持久化 kernel（核间协作栅栏会死锁）；`num_ai_cores = 36` 实卡执行待 36-AIC 硬件就绪后运行 `test_mega_moe_stage4.py --num-ai-cores 36 --num-experts 640`（或 `704`）。
+4. **MegaGate + Mega-MoE 单冗余专家动态连续调度闭环测试**（`test_eplb_chain.py` / `run_eplb_chain.sh`，内置 `megagate_unified/`）：
+   - 串接 `bf16_mega_gate (ids_dtype="int64", routed_scaling_factor=2.5) → mega-moe (E_local=10, RMSNorm) → cum_stats 原子热点收集 → 贪心 EPLB 动态更新 to_physical_map / logical_count 与副本权重 → 无 Workspace 重置连续调度`，并在 `uniform` 与 `hotspot` 场景下分别输出 `MegaGate (decode + physical_map)`、**`Mega-MoE` 自身独立耗时与时间差（Δ vs E9 / Δ vs PreEPLB）**、`KernelSum` 与 `E2E Event` 耗时。
+   - **单机 8 卡（EP8, 32-AIC）**：`bash run_eplb_chain.sh`
+   - **8 机 64 卡（EP64, 32-AIC, URMA+E2+B3）**：
+     ```bash
+     # 可选：离线 CPU 预编译 Mega-MoE E=576 & E=640（不占卡）
+     NNODES=8 bash run_eplb_chain.sh --precompile
+     # 8 台节点同时执行（NODE_RANK=0..7）
+     NNODES=8 NODE_RANK=$RUN_NODE_ID MASTER_ADDR=<NODE0_IP> bash run_eplb_chain.sh
+     ```
+
 
