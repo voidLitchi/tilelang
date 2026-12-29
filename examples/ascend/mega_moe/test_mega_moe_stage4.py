@@ -521,7 +521,7 @@ def run_precompile(args):
     n_built = 0
     for cap_v in caps:
         print(
-            f"[PRECOMPILE] EP{num_ranks} E={E} cap={cap_v} mode={args.mode} "
+            f"[PRECOMPILE] EP{num_ranks} E={E} cap={cap_v} cores={args.num_ai_cores} mode={args.mode} "
             f"b3={args.b3_mode} combine_urma={mode_cfg['combine_urma']} dispatch_urma={mode_cfg['dispatch_urma']}",
             flush=True,
         )
@@ -533,6 +533,7 @@ def run_precompile(args):
             num_topk=args.topk,
             hidden=args.hidden,
             intermediate_hidden=args.intermediate,
+            num_ai_cores=args.num_ai_cores,
             **mode_cfg_for_build(mode_cfg),
             **b3_kw,
         )
@@ -546,6 +547,7 @@ def run_precompile(args):
                 num_topk=args.topk,
                 hidden=args.hidden,
                 intermediate_hidden=args.intermediate,
+                num_ai_cores=args.num_ai_cores,
                 **mode_cfg_for_build(mode_cfg),
                 opt_b3_head_coop=False,
             )
@@ -613,7 +615,7 @@ def worker(local_rank: int, args):
     if rank == 0:
         print(
             f"[MEGA-MOE TEST] EP{num_ranks} ({args.num_nodes}x{args.local_world_size}) | "
-            f"E={E} (E_local={e_loc}), K={K}, SH={SH}, H={H}, I={I}\n"
+            f"E={E} (E_local={e_loc}), K={K}, SH={SH}, H={H}, I={I}, num_ai_cores={args.num_ai_cores}\n"
             f"                shapes={shapes} | caps={unique_caps} | mode={args.mode} "
             f"(ll={mode_cfg['low_latency']}, rms={mode_cfg['has_rms_norm']}) | routing={args.routing}\n"
             f"                comm: combine_urma={combine_urma}, dispatch_urma={mode_cfg['dispatch_urma']} "
@@ -681,6 +683,7 @@ def worker(local_rank: int, args):
                 num_topk=K,
                 hidden=H,
                 intermediate_hidden=I,
+                num_ai_cores=args.num_ai_cores,
                 **mode_cfg_for_build(mode_cfg),
                 **b3_kw,
             )
@@ -693,6 +696,7 @@ def worker(local_rank: int, args):
                     num_topk=K,
                     hidden=H,
                     intermediate_hidden=I,
+                    num_ai_cores=args.num_ai_cores,
                     **mode_cfg_for_build(mode_cfg),
                     opt_b3_head_coop=False,
                 )
@@ -714,7 +718,7 @@ def worker(local_rank: int, args):
         if run_ascendc
         else 0
     )
-    req_bytes = max(ac_bytes_max, tl_max_layout.num_aligned_bytes + 4096)
+    req_bytes = max(ac_bytes_max, tl_max_layout.num_aligned_bytes + tl_max_layout.trace_bytes)
     rank_hosts = [r // args.local_world_size for r in range(num_ranks)]
     comm_name = group._get_backend(torch.device("npu")).get_hccl_comm_name(rank)
     try:
@@ -775,6 +779,7 @@ def worker(local_rank: int, args):
             num_ranks=num_ranks,
             rank_hosts=rank_hosts,
             buffer_name="tl_mega_moe_generic_test",
+            num_jetties=args.num_ai_cores,
         )
     torch.npu.synchronize()
     dist.barrier(group)
@@ -841,7 +846,10 @@ def worker(local_rank: int, args):
             p_max, p_mean, p_min = gather_stats(p.dur_us, group, num_ranks)
             r0_mad = round(float(getattr(p, "aic_mad", 0.0)) * 100.0, 2)
             r0_vec = round(float(getattr(p, "aiv_vec", 0.0)) * 100.0, 2)
-        rf = compute_megamoe_roofline(T, e_loc, K, SH, H, I, p_max, has_rms_norm=mode_cfg["has_rms_norm"])
+        peak_scaled = ASCEND950DT_32_PEAK_MXFP8_GFLOPS * (args.num_ai_cores / 32.0)
+        rf = compute_megamoe_roofline(
+            T, e_loc, K, SH, H, I, p_max, has_rms_norm=mode_cfg["has_rms_norm"], peak_gflops=peak_scaled
+        )
         return y1, dict(
             max_us=round(p_max, 2),
             mean_us=round(p_mean, 2),
@@ -1043,6 +1051,7 @@ def main():
     p.add_argument("--shapes", type=str, default="96", help="Comma-separated T values, e.g. '96' or '4,8,12,16,24,32,48,64,96,128'")
     p.add_argument("--per-shape-cap", action="store_true", help="Compile dedicated cap=T per shape instead of cap buckets")
     p.add_argument("--num-experts", type=int, default=0, help="Global routed experts E (0 = auto 9 * world_size)")
+    p.add_argument("--num-ai-cores", type=int, default=32, help="Number of AI Cores (multiple of 4, e.g. 20,24,28,32,36)")
     p.add_argument("--topk", type=int, default=8)
     p.add_argument("--shared", type=int, default=1)
     p.add_argument("--hidden", type=int, default=7168)

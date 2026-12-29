@@ -557,3 +557,21 @@ NNODES=8 NODE_RANK=<0..7> MASTER_ADDR=<NODE0_IP> \
 > \* 注：
 > 1. 上表最后一列同集群实测 `AscendC` 基线当前实际走的是 MTE Combine 路径（URMA 路径待后续环境配置就绪后补测）；作为参考，历史 B09 集群 `AscendC URMA` 在 `T=96` 实测为 `220.83 us max / 212.07 us mean`，当前 `E2 + B3`（`204.44 us max / 200.79 us mean`）领先约 **`16.4 us`（max）**。
 > 2. 上表中 `T ≤ 32` 与 `T = 128` 展示的是已实测的 `E2_B0 (32:32)` 实测值；运行期自适应门控代码在 `T ≤ 36` 与 `T > 108` 下额外保留了 `Scalar kDispatched`（B1），预期与 `E2_B0` 持平或进一步小幅优于 `E2_B0`（如 `T=8` 实测 `B3` 已降至 `149.14 us`）。
+
+---
+
+## 十、EPLB 冗余专家（`E_local = 10 / 11`）与 36-AIC 算力卡支持
+
+在同步上游 `45dd39b`（含 `BUG-01 NOTALLOC_KEEP`、`BUG-15` 与 `R-01~R-08`）基础上，本分支新增对 **每卡 1–2 个冗余专家（EP64 下 `E = 640 / 704`）** 与 **36-AIC 计算卡（`num_ai_cores = 36`，72 AIV，2×18 Locality Domains）** 的完整支持：
+
+1. **修复 3 处非 2 次幂位遮罩缺陷**（`standalone_ops/mega_moe_stage4_comm.hpp`）：
+   - `combine_reduce_sentinel_vec`（SGLang half-tail）、`combine_reduce_vec`（非 Sentinel half-tail）与 `reset_reduce` 中的 `aiv_idx & (kNumAIVs / 2u - 1u)` 在 `num_ai_cores = 20 / 24 / 28 / 36` 等非 2 次幂核数下会失效（如 36-AIC 时 `35 = 0b100011`），统一改为无除法精确分支 `(aiv_idx < kNumAICores) ? aiv_idx : (aiv_idx - kNumAICores)`。
+2. **全链路参数化 `num_ai_cores`（要求 `num_ai_cores >= 4` 且为 4 的倍数）**：
+   - `mega_moe_stage4_comm.hpp` 支持 `TL_S4_NUM_AI_CORES` 编译宏与 `static_assert(kNumAICores % 4u == 0u)`（保证 2 Locality Domains、4 Progress Shards、2-Lane URMA `1:3` 映射与 8-Shard Hybrid Reduce 全数整除），并新增 `E % R == 0`、`E <= 1024` 静态断言。
+   - `Stage4WorkspaceLayout`、`build_mega_moe_stage4(..., num_ai_cores=36)`、`T.Kernel(num_ai_cores)`、`urma_rows((num_ai_cores,))`、`trace_bytes = aligned(num_ai_cores * 128, 512)`（36-AIC 为 `4608 B`）、`prof_num_blocks`、`layout_signature` 与 `_Stage4KernelWrapper._jetty_cache_end` 全链路同步参数化。
+   - B3 协同 AIV0 默认值改为 `min(num_ai_cores // 2, max(0, num_ai_cores - E_local))`（32-AIC 维持 16，36-AIC 自动启用 18 核 = Domain 1 全域，且永不与 `core 0..E_local-1` 元数据核冲突）。
+3. **验证与使用方式**（`test_eplb_and_36aic.py` & `test_mega_moe_stage4.py --num-ai-cores 36 --num-experts 640`）：
+   - **离线 36-AIC EP64 编译验证**：8/8 生产配置（`E=576/640/704`、RMSNorm/SGLang、URMA+E2+B3、Trace/InstProf、Prefill `cap=2048`）全部通过 `Target("ascend")` 编译与静态断言。
+   - **32-AIC 实卡非 2 次冪核数精度验证（`lab950-10` EP8）**：36/36 全数 PASS（`C ∈ {20, 24, 28, 32} × E_local ∈ {9, 10, 11}`，覆盖全部 SGLang half-tail、空冗余专家、越界路由、5-step 连续无重置及 AscendC 对标；全部 `det=0, nan=0, neq_vs_32=0, cos=1.000000`）。
+   - **注意**：切勿在 32-AIC 硬件上直接 launch `num_ai_cores = 36` 的持久化 kernel（核间协作栅栏会死锁）；`num_ai_cores = 36` 实卡执行待 36-AIC 硬件就绪后运行 `test_mega_moe_stage4.py --num-ai-cores 36 --num-experts 640`（或 `704`）。
+

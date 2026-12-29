@@ -123,6 +123,9 @@
 #ifndef TL_S4_SIM_PULL_DELAY_CYCLES
 #define TL_S4_SIM_PULL_DELAY_CYCLES 0ull
 #endif
+#ifndef TL_S4_NUM_AI_CORES
+#define TL_S4_NUM_AI_CORES 32
+#endif
 #ifndef TL_S4_SIM_PUSH_DELAY_CYCLES
 #define TL_S4_SIM_PUSH_DELAY_CYCLES 0ull
 #endif
@@ -136,10 +139,12 @@ namespace tl_mega_s4 {
 // 1. Hardware Constants & Helpers
 // ===========================================================================
 
-inline constexpr uint32_t kNumAICores = 32;
+inline constexpr uint32_t kNumAICores = static_cast<uint32_t>(TL_S4_NUM_AI_CORES);
 inline constexpr uint32_t kNumAIVs = 2 * kNumAICores;
 inline constexpr uint32_t kNumLocalityDomains = 2;
 inline constexpr uint32_t kNumAICoresPerDomain = kNumAICores / kNumLocalityDomains;
+static_assert(kNumAICores >= 4u && (kNumAICores % 4u) == 0u,
+              "TL_S4_NUM_AI_CORES must be a positive multiple of 4 (2 domains x 4 progress shards / 2-lane URMA)");
 
 inline constexpr uint32_t L1SizeBytes = 512 * 1024;
 inline constexpr uint32_t L0ASizeBytes = 64 * 1024;
@@ -165,6 +170,10 @@ inline constexpr uint8_t kMetadataComplete = 2;
 inline constexpr uint32_t kNumMaxRanks = 256;
 inline constexpr uint32_t kNumMaxExperts = 1024;
 inline constexpr uint32_t kNumMaxLocalExperts = 512;
+static_assert((TL_S4_NUM_EXPERTS % TL_S4_NUM_RANKS) == 0,
+              "TL_S4_NUM_EXPERTS must be divisible by TL_S4_NUM_RANKS");
+static_assert(TL_S4_NUM_EXPERTS <= kNumMaxExperts,
+              "TL_S4_NUM_EXPERTS exceeds kNumMaxExperts (1024)");
 inline constexpr uint64_t kNumBufferAlignmentBytes = 512;
 inline constexpr uint32_t kNumDispatchThreads = 512;
 inline constexpr uint32_t kNumThreadsPerWarp = 32;
@@ -3064,7 +3073,8 @@ __aicore__ inline bool advance_combine_reduce(
             const uint32_t token_limit = half_tail ? (tail_start + kNumAIVs) : num_tokens;
             const auto refill_one = [&]() __aicore__ {
                 if (half_tail && state.token_idx >= tail_start) {
-                    const uint32_t half_idx = state.aiv_idx & (kNumAIVs / 2u - 1u);
+                    const uint32_t half_idx =
+                        (state.aiv_idx < kNumAICores) ? state.aiv_idx : (state.aiv_idx - kNumAICores);
                     state.token_idx = tail_start + kNumAIVs;
                     if (half_idx >= tail_rem) {
                         return;
@@ -3396,7 +3406,8 @@ __aicore__ inline bool advance_combine_reduce(
                         uint32_t next_ch_base = 0u;
                         uint32_t next_ch_len = kConfig.hidden;
                         if (half_tail && state.token_idx >= tail_start) {
-                            const uint32_t half_idx = state.aiv_idx & (kNumAIVs / 2u - 1u);
+                            const uint32_t half_idx =
+                                (state.aiv_idx < kNumAICores) ? state.aiv_idx : (state.aiv_idx - kNumAICores);
                             if (half_idx < tail_rem) {
                                 next_tok = tail_start + half_idx;
                                 next_ch_base = (state.aiv_idx < kNumAIVs / 2u) ? 0u : (kConfig.hidden / 2u);
@@ -4884,7 +4895,8 @@ __aicore__ inline void reset_reduce(CombineReduceState& r, uint32_t aiv_idx, uin
         const uint32_t tail_start = (num_tokens / kNumAIVs) * kNumAIVs;
         const uint32_t tail_rem = num_tokens - tail_start;
         if (tail_start > 0u && tail_rem > 0u && tail_rem <= kNumAIVs / 2u) {
-            r.num_remaining_tokens = (tail_start / kNumAIVs) + ((aiv_idx & (kNumAIVs / 2u - 1u)) < tail_rem ? 1u : 0u);
+            const uint32_t half_idx = (aiv_idx < kNumAICores) ? aiv_idx : (aiv_idx - kNumAICores);
+            r.num_remaining_tokens = (tail_start / kNumAIVs) + (half_idx < tail_rem ? 1u : 0u);
         } else {
             r.num_remaining_tokens = num_tokens > aiv_idx ? cdiv(num_tokens - aiv_idx, kNumAIVs) : 0;
         }

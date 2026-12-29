@@ -240,8 +240,19 @@ class Stage4WorkspaceLayout:
     intermediate_hidden: int
     dispatch_urma: bool = False
     enable_inst_prof: bool = False
+    num_ai_cores: int = K_NUM_AI_CORES
 
     def __post_init__(self):
+        self.num_ai_cores = int(self.num_ai_cores)
+        assert self.num_ai_cores >= 4 and (self.num_ai_cores % 4 == 0), (
+            f"num_ai_cores must be a positive multiple of 4 (e.g. 20, 24, 28, 32, 36), got {self.num_ai_cores}"
+        )
+        assert self.num_experts % self.num_ranks == 0, (
+            f"num_experts ({self.num_experts}) must be divisible by num_ranks ({self.num_ranks})"
+        )
+        assert self.num_experts <= K_NUM_MAX_EXPERTS, (
+            f"num_experts ({self.num_experts}) exceeds K_NUM_MAX_EXPERTS ({K_NUM_MAX_EXPERTS})"
+        )
         self.shared_intermediate_hidden = self.num_shared_experts * self.intermediate_hidden
         self.num_input_sf_pairs = self.hidden // MX_SF_DIVISOR
         self.num_src_slots_per_expert = _aligned(self.num_max_tokens_per_rank * self.num_topk, K_L2_SECTOR_BYTES // 8)
@@ -259,8 +270,8 @@ class Stage4WorkspaceLayout:
 
         num_compute_blocks = (
             1
-            + _cdiv(K_NUM_AI_CORES, self.hidden // BLOCK_N)
-            + _cdiv(3 * K_NUM_AI_CORES, self.intermediate_hidden // (BLOCK_N // 2))
+            + _cdiv(self.num_ai_cores, self.hidden // BLOCK_N)
+            + _cdiv(3 * self.num_ai_cores, self.intermediate_hidden // (BLOCK_N // 2))
         )
         ring_blks = _aligned(num_compute_blocks + 2 * K_NUM_COMPLETION_M_BLOCKS, K_NUM_COMPLETION_M_BLOCKS)
         self.num_ring_blocks = min(self.num_max_m_blocks, ring_blks)
@@ -286,11 +297,11 @@ class Stage4WorkspaceLayout:
         self.off_expert_recv_stats = alloc(K_NUM_MAX_EXPERTS, 4)
         self.off_fast_src_metadata = alloc(2 * self.fast_bank_elems, 8, K_BUF_ALIGN_BYTES)
         self.off_routed_m_block_count = alloc(1, 4, K_L2_SECTOR_BYTES)
-        self.off_urma_jetty_cache = alloc(K_NUM_AI_CORES * K_JETTY_CACHE_BYTES_PER_CORE, 1, K_BUF_ALIGN_BYTES)
+        self.off_urma_jetty_cache = alloc(self.num_ai_cores * K_JETTY_CACHE_BYTES_PER_CORE, 1, K_BUF_ALIGN_BYTES)
 
         self.off_progress_blocks = alloc(4 * self.num_max_progress_blocks * K_NUM_PROGRESS_SHARDS, K_L2_SECTOR_BYTES)
-        self.off_progress_num_issued = alloc(K_NUM_AI_CORES, K_L2_SECTOR_BYTES)
-        self.off_progress_metadata_ready = alloc(K_NUM_AI_CORES, K_L2_SECTOR_BYTES)
+        self.off_progress_num_issued = alloc(self.num_ai_cores, K_L2_SECTOR_BYTES)
+        self.off_progress_metadata_ready = alloc(self.num_ai_cores, K_L2_SECTOR_BYTES)
 
         self.off_expert_src_m_end = alloc((self.num_experts // self.num_ranks) * self.src_m_end_gm_stride, 4, K_BUF_ALIGN_BYTES)
         self.off_expert_src_m_stride = alloc(self.num_experts // self.num_ranks, 4, K_L2_SECTOR_BYTES)
@@ -341,14 +352,15 @@ class Stage4WorkspaceLayout:
             self.off_dispatch_urma_send = 0
             self.off_dispatch_urma_recv = 0
         self.num_aligned_bytes = _aligned(off, 2 * 1024 * 1024)
+        self.trace_bytes = _aligned(self.num_ai_cores * 16 * 8, K_BUF_ALIGN_BYTES)
         self.prof_num_roles = PROF_NUM_ROLES
-        self.prof_num_blocks = K_NUM_AI_CORES
+        self.prof_num_blocks = self.num_ai_cores
         self.prof_max_events = PROF_MAX_EVENTS
         self.prof_event_bytes = PROF_EVENT_BYTES
         self.prof_bytes = (
             PROF_HEADER_BYTES
-            + PROF_NUM_ROLES * K_NUM_AI_CORES * PROF_DESC_BYTES
-            + PROF_NUM_ROLES * K_NUM_AI_CORES * PROF_MAX_EVENTS * PROF_EVENT_BYTES
+            + PROF_NUM_ROLES * self.num_ai_cores * PROF_DESC_BYTES
+            + PROF_NUM_ROLES * self.num_ai_cores * PROF_MAX_EVENTS * PROF_EVENT_BYTES
         )
         self.off_prof = self.num_aligned_bytes if self.enable_inst_prof else 0
         self.ws_total_bytes = (
@@ -382,6 +394,7 @@ class Stage4WorkspaceLayout:
             self.intermediate_hidden,
             self.dispatch_urma,
             self.enable_inst_prof,
+            self.num_ai_cores,
             bool(use_sentinel),
             self.off_combine_input,
             self.off_dispatch_urma_recv,
@@ -780,6 +793,7 @@ def build_mega_moe_stage4(
     enable_inst_prof: bool = False,
     prof_sync_mode: int = 0,
     prof_k_sample_tasks: int = 2,
+    num_ai_cores: int = K_NUM_AI_CORES,
 ):
     """Compile the Stage 4 1:1 AscendC-Parity TileLang Mega-MoE kernel (1 launch / rank, Prefill & Decode).
 
@@ -802,15 +816,30 @@ def build_mega_moe_stage4(
         recompilation. Set `opt_b3_head_coop=False` to disable B3 completely (clean 32:32 E2 baseline).
         Override bounds via `opt_coop_disp_min_tokens` / `opt_coop_disp_max_tokens` (`-1`=auto, `0`=unbounded).
     """
+    num_ai_cores = int(num_ai_cores)
+    assert num_ai_cores >= 4 and (num_ai_cores % 4 == 0), (
+        f"num_ai_cores must be a positive multiple of 4 (e.g. 20, 24, 28, 32, 36), got {num_ai_cores}"
+    )
+    assert num_experts % num_ranks == 0, (
+        f"num_experts ({num_experts}) must be divisible by num_ranks ({num_ranks})"
+    )
+    assert num_experts <= K_NUM_MAX_EXPERTS, (
+        f"num_experts ({num_experts}) exceeds K_NUM_MAX_EXPERTS ({K_NUM_MAX_EXPERTS})"
+    )
+    e_local_cfg = num_experts // num_ranks
     eff_scalar_disp_pub = (
         (bool(opt_b3_head_coop) and bool(low_latency))
         if opt_scalar_disp_pub is None
         else bool(opt_scalar_disp_pub)
     )
+    default_coop_aiv0 = min(num_ai_cores // 2, max(0, num_ai_cores - e_local_cfg))
     eff_coop_disp_aiv0 = (
-        (16 if (opt_b3_head_coop and low_latency) else 0)
+        (default_coop_aiv0 if (opt_b3_head_coop and low_latency) else 0)
         if opt_coop_disp_aiv0 is None
         else int(opt_coop_disp_aiv0)
+    )
+    assert 0 <= eff_coop_disp_aiv0 <= num_ai_cores, (
+        f"opt_coop_disp_aiv0 ({eff_coop_disp_aiv0}) must be in [0, num_ai_cores={num_ai_cores}]"
     )
     if combine_urma:
         assert low_latency and num_ranks in (8, 16, 32, 64), (
@@ -851,6 +880,7 @@ def build_mega_moe_stage4(
         intermediate_hidden=intermediate_hidden,
         dispatch_urma=dispatch_urma,
         enable_inst_prof=enable_inst_prof,
+        num_ai_cores=num_ai_cores,
     )
 
     E_local = num_experts // num_ranks
@@ -871,12 +901,16 @@ def build_mega_moe_stage4(
     RING_ROWS = ws_layout.num_ring_rows
     SH_M_BLKS = max(ws_layout.num_max_shared_m_blocks, 1)
     PADDED_SH_ROWS = max(ws_layout.num_padded_shared_rows, BLOCK_M)
-    WS_BYTES = max(ws_layout.ws_total_bytes, int(trace_offset_bytes) + 4096) if trace_offset_bytes else ws_layout.ws_total_bytes
+    WS_BYTES = (
+        max(ws_layout.ws_total_bytes, int(trace_offset_bytes) + ws_layout.trace_bytes)
+        if trace_offset_bytes
+        else ws_layout.ws_total_bytes
+    )
 
     prof_header = (
         f"#define TL_S4_PROF_ENABLE 1\n"
         f"#define TL_S4_PROF_OFFSET {ws_layout.off_prof}ull\n"
-        f"#define TL_S4_PROF_NUM_BLOCKS {K_NUM_AI_CORES}\n"
+        f"#define TL_S4_PROF_NUM_BLOCKS {num_ai_cores}\n"
         f"#define TL_S4_PROF_MAX_EVENTS {PROF_MAX_EVENTS}\n"
         f"#define TL_S4_PROF_CLOCK_MHZ {PROF_CLOCK_MHZ}\n"
         f"#define TL_S4_PROF_SYNC_MODE {1 if prof_sync_mode else 0}\n"
@@ -886,6 +920,7 @@ def build_mega_moe_stage4(
         else "#define TL_S4_PROF_ENABLE 0\n"
     )
     header_src = (
+        f"#define TL_S4_NUM_AI_CORES {num_ai_cores}\n"
         f"#define TL_S4_NUM_RANKS {num_ranks}\n"
         f"#define TL_S4_NUM_EXPERTS {num_experts}\n"
         f"#define TL_S4_NUM_SHARED_EXPERTS {num_shared_experts}\n"
@@ -1469,7 +1504,7 @@ def build_mega_moe_stage4(
             urma_channels_addr,
             urma_rows,
         ):
-            with T.Kernel(K_NUM_AI_CORES) as block_idx:
+            with T.Kernel(num_ai_cores) as block_idx:
                 T.import_source(header_src)
 
                 # Keep TileLang's dynamic UB allocation at 192 KiB (ub_accum=128 KiB + ub_v_scratch=64 KiB)
@@ -2116,7 +2151,7 @@ def build_mega_moe_stage4(
                 activation_clamp: T.float32,
                 rms_eps: T.float32,
                 urma_channels_addr: T.int64,
-                urma_rows: T.Tensor((K_NUM_AI_CORES,), "int32"),
+                urma_rows: T.Tensor((num_ai_cores,), "int32"),
             ):
                 run_stage4_kernel(
                     ws_u8, peer_offsets, in_x, in_x_sf, r_l1_x, r_l1_sf, r_l2_x, r_l2_sf, r_out,
@@ -2197,7 +2232,7 @@ class _Stage4KernelWrapper:
         self._combine_urma = combine_urma
         self._expected_sig = ws_layout.layout_signature(use_sentinel)
         self._jetty_cache_start = ws_layout.off_urma_jetty_cache
-        self._jetty_cache_end = ws_layout.off_urma_jetty_cache + K_NUM_AI_CORES * K_JETTY_CACHE_BYTES_PER_CORE
+        self._jetty_cache_end = ws_layout.off_urma_jetty_cache + ws_layout.num_ai_cores * K_JETTY_CACHE_BYTES_PER_CORE
 
     def __getattr__(self, name: str):
         return getattr(self._kernel, name)
